@@ -1,0 +1,27 @@
+{
+  "$description": "OrbitSSH Android design tokens aligned to the desktop Midnight UI and ui-midnight terminal.",
+  "source": {
+    "ui": "OrbitSSH/infrastructure/config/uiThemes.ts#midnight",
+    "terminal": "OrbitSSH/infrastructure/config/terminalThemes/modern.ts#ui-midnight",
+    "logo": "app/src/main/res/drawable-nodpi/orbitssh_logo.png"
+  },
+  "color": {
+    "canvas": "#121721",
+    "panel": "#181C25",
+    "control": "#22272F",
+    "border": "#242B38",
+    "foreground": "#EDF2F7",
+    "mutedForeground": "#ABB0BA",
+    "primary": "#38BDFF",
+    "onPrimary": "#07141E",
+    "terminalCanvas": "#141822",
+    "terminalText": "#C9D1D9",
+    "terminalCursor": "#58A6FF",
+    "terminalSelection": "#264F78",
+    "success": "#3FB950",
+    "warning": "#D29922",
+    "danger": "#F85149"
+  },
+  "radiusDp": { "control": 8, "panel": 12 },
+  "sizeDp": { "minimumTarget": 48 }
+}

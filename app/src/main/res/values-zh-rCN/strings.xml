@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OrbitSSH</string>
+    <string name="tab_hosts">主机</string>
+    <string name="tab_sessions">会话</string>
+    <string name="tab_vault">资产</string>
+    <string name="tab_settings">设置</string>
+
+    <string name="space_personal">个人</string>
+    <string name="space_team">团队 · 共享</string>
+    <string name="team_role_banner">成员 · 按团队角色访问共享主机</string>
+    <string name="search_hosts">搜索名称、地址、用户或标签</string>
+    <string name="filter_all">全部</string>
+    <string name="filter_fav">收藏</string>
+    <string name="filter_recent">最近</string>
+    <string name="group_all">全部分组</string>
+    <string name="group_prod">生产集群</string>
+    <string name="group_edge">边缘节点</string>
+    <string name="group_db">数据库</string>
+    <string name="add_host">新增主机</string>
+    <string name="edit_host">编辑主机</string>
+    <string name="delete_host">删除</string>
+    <string name="save">保存</string>
+    <string name="cancel">取消</string>
+    <string name="close">关闭</string>
+    <string name="connect">连接</string>
+    <string name="disconnect">断开</string>
+    <string name="disconnect_all">全部断开</string>
+    <string name="sftp">SFTP</string>
+    <string name="terminal">终端</string>
+    <string name="edit">编辑</string>
+    <string name="via_jump">经由 %1$s</string>
+    <string name="unpinned_badge">未信任指纹</string>
+    <string name="no_hosts">没有匹配的主机</string>
+    <string name="no_hosts_hint">点击右上角 + 添加服务器主机。</string>
+    <string name="no_sessions">当前没有活跃会话</string>
+    <string name="go_hosts">前往主机列表连接</string>
+    <string name="alt_workspace_banner">当前为本地独立备用工作区 · 无云端同步记录</string>
+
+    <string name="label_name">备注名称</string>
+    <string name="label_host">主机地址或 IP</string>
+    <string name="label_port">端口</string>
+    <string name="label_user">用户名</string>
+    <string name="label_password">SSH 密码</string>
+    <string name="label_passphrase">私钥口令（可选）</string>
+    <string name="auth_dialog_title">连接 %1$s</string>
+    <string name="auth_use_key">使用已保存私钥：%1$s</string>
+    <string name="connecting">正在连接…</string>
+
+    <string name="tofu_title">首次连接主机指纹确认</string>
+    <string name="tofu_desc">尚未记录该服务器指纹，请通过可信渠道核对后再继续连接：</string>
+    <string name="tofu_reject">拒绝</string>
+    <string name="tofu_accept">信任并连接</string>
+    <string name="changed_title">安全警告：主机密钥已变更</string>
+    <string name="changed_desc">服务器返回的指纹与本地固定记录不一致，连接已被硬阻断。</string>
+    <string name="changed_dismiss">关闭并保持断开</string>
+
+    <string name="paste_title">确认粘贴多行命令？</string>
+    <string name="paste_desc">以下内容包含换行符，可能在远程终端中立即执行。</string>
+    <string name="paste_confirm">仍要粘贴</string>
+    <string name="paste_invalid">仅支持 8 KiB 以内且不含控制字符的纯文本。</string>
+
+    <string name="key_esc">Esc</string>
+    <string name="key_tab">Tab</string>
+    <string name="key_ctrl">Ctrl</string>
+    <string name="key_alt">Alt</string>
+    <string name="key_paste">粘贴</string>
+    <string name="key_snippets">片段</string>
+    <string name="key_symbols">符号</string>
+
+    <string name="sftp_up">上级</string>
+    <string name="sftp_new_dir">新建目录</string>
+    <string name="sftp_refresh">刷新</string>
+    <string name="sftp_empty">当前目录为空</string>
+    <string name="sftp_atomic_save">原子安全保存 (.partial → rename)</string>
+    <string name="sftp_saved">已通过原子重命名安全保存</string>
+    <string name="sftp_not_connected">请先建立 SSH 连接后再通过 SFTP 浏览文件。</string>
+
+    <string name="vault_keychain">钥匙串</string>
+    <string name="vault_snippets">命令片段</string>
+    <string name="vault_forwarding">端口转发</string>
+    <string name="generate_ed25519">生成 Ed25519 密钥</string>
+    <string name="copy_pubkey">复制公钥</string>
+    <string name="pubkey_copied">公钥已复制到剪贴板</string>
+    <string name="key_generated">已通过 Rust 内核生成新 Ed25519 密钥</string>
+    <string name="run">运行</string>
+    <string name="status_active">运行中</string>
+    <string name="status_stopped">已停止</string>
+    <string name="passwords_header">保存的密码</string>
+
+    <string name="cloud_title">Orbit Cloud 同步</string>
+    <string name="cloud_signed_out">本地主机与钥匙串可完全离线免费使用，无需登录账号。</string>
+    <string name="cloud_billing_note">账号订阅与团队管理请在桌面端或官网完成。</string>
+    <string name="security_title">安全与隐私</string>
+    <string name="lock_now">立即锁定应用</string>
+    <string name="lock_now_sub">超时自动锁屏 · 清理敏感视图状态</string>
+    <string name="biometric_unlock">生物识别解锁</string>
+    <string name="biometric_sub">使用系统指纹或面容解锁主工作区</string>
+    <string name="flag_secure_title">防截屏保护（FLAG_SECURE）</string>
+    <string name="flag_secure_sub">已强制开启，禁止系统截图与录屏</string>
+    <string name="pinned_keys_title">已固定主机指纹</string>
+    <string name="pinned_keys_count">已固定 %1$d 台主机（变更硬阻断）</string>
+    <string name="duress_title">胁迫密码与备用工作区</string>
+    <string name="duress_sub">输入备用密码时自动断开活跃会话并切入独立空间</string>
+    <string name="appearance_title">终端外观与内核</string>
+    <string name="font_size_label">默认字号</string>
+    <string name="core_version_label">Rust SSH 内核版本</string>
+
+    <string name="lock_title">输入锁屏密码</string>
+    <string name="lock_desc">验证后打开本地 OrbitSSH 加密工作区</string>
+    <string name="lock_hint">输入密码</string>
+    <string name="unlock">解锁</string>
+    <string name="lock_error">密码不正确，请重试。</string>
+
+    <string name="notif_channel_name">活跃 SSH 会话</string>
+    <string name="notif_title">OrbitSSH 会话后台保活中</string>
+    <string name="notif_text">当前有 %1$d 个活跃 SSH 会话</string>
+    <string name="brand_desc">OrbitSSH 徽标</string>
+</resources>

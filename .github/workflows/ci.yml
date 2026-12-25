@@ -1,0 +1,89 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-android:
+    name: test-lint-and-debug-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ANDROID_NDK_VERSION: "27.2.12479018"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Setup Android SDK & NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:?}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Run Rust unit tests
+        working-directory: rust
+        run: cargo test --locked
+
+      - name: Build Rust Android libraries & UniFFI bindings
+        run: ./scripts/build-rust-android.sh --abis arm64-v8a,x86_64
+
+      - name: Run Gradle tests, lint, and assemble debug APK
+        run: ./gradlew --no-daemon --console=plain :core:model:test :core:terminal:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+
+      - name: Verify APK signature and native libraries
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          unzip -l "$APK" | grep -E "lib/(arm64-v8a|x86_64)/liborbitssh_core\.so"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          mkdir -p artifacts
+          cp "$APK" artifacts/OrbitSSH-android-debug.apk
+          (cd artifacts && sha256sum OrbitSSH-android-debug.apk > SHA256SUMS.txt)
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrbitSSH-Android-debug-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OrbitSSH</string>
+    <string name="tab_hosts">Hosts</string>
+    <string name="tab_sessions">Sessions</string>
+    <string name="tab_vault">Vault</string>
+    <string name="tab_settings">Settings</string>
+
+    <string name="space_personal">Personal</string>
+    <string name="space_team">Team · Shared</string>
+    <string name="team_role_banner">Member · Read/Connect according to role</string>
+    <string name="search_hosts">Search name, host, user or tag</string>
+    <string name="filter_all">All</string>
+    <string name="filter_fav">Favorites</string>
+    <string name="filter_recent">Recent</string>
+    <string name="group_all">All Groups</string>
+    <string name="group_prod">Production</string>
+    <string name="group_edge">Edge</string>
+    <string name="group_db">Database</string>
+    <string name="add_host">New Host</string>
+    <string name="edit_host">Edit Host</string>
+    <string name="delete_host">Delete</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Close</string>
+    <string name="disconnect_all">Disconnect All</string>
+    <string name="sftp">SFTP</string>
+    <string name="terminal">Terminal</string>
+    <string name="edit">Edit</string>
+    <string name="via_jump">via %1$s</string>
+    <string name="unpinned_badge">Unverified</string>
+    <string name="no_hosts">No matching hosts</string>
+    <string name="no_hosts_hint">Tap + to add a server host.</string>
+    <string name="no_sessions">No active sessions</string>
+    <string name="go_hosts">Connect from Hosts</string>
+    <string name="alt_workspace_banner">Isolated alternate workspace · no cloud sync history</string>
+
+    <string name="label_name">Label</string>
+    <string name="label_host">Hostname or IP</string>
+    <string name="label_port">Port</string>
+    <string name="label_user">Username</string>
+    <string name="label_password">SSH Password</string>
+    <string name="label_passphrase">Key Passphrase (optional)</string>
+    <string name="auth_dialog_title">Connect to %1$s</string>
+    <string name="auth_use_key">Use saved key: %1$s</string>
+    <string name="connecting">Connecting…</string>
+
+    <string name="tofu_title">Verify New Host Fingerprint</string>
+    <string name="tofu_desc">This host key is not pinned yet. Verify it with a trusted source before continuing:</string>
+    <string name="tofu_reject">Reject</string>
+    <string name="tofu_accept">Trust &amp; Connect</string>
+    <string name="changed_title">Security Alert: Host Key Changed</string>
+    <string name="changed_desc">The server fingerprint does not match the pinned record. Connection has been blocked.</string>
+    <string name="changed_dismiss">Dismiss &amp; Stay Disconnected</string>
+
+    <string name="paste_title">Confirm Multi-line Paste?</string>
+    <string name="paste_desc">This text contains line breaks that may execute immediately on the remote host.</string>
+    <string name="paste_confirm">Paste Anyway</string>
+    <string name="paste_invalid">Only plain text up to 8 KiB without control characters is allowed.</string>
+
+    <string name="key_esc">Esc</string>
+    <string name="key_tab">Tab</string>
+    <string name="key_ctrl">Ctrl</string>
+    <string name="key_alt">Alt</string>
+    <string name="key_paste">Paste</string>
+    <string name="key_snippets">Snippets</string>
+    <string name="key_symbols">Keys</string>
+
+    <string name="sftp_up">Up</string>
+    <string name="sftp_new_dir">New Dir</string>
+    <string name="sftp_refresh">Refresh</string>
+    <string name="sftp_empty">Directory is empty</string>
+    <string name="sftp_atomic_save">Atomic Safe Save (.partial → rename)</string>
+    <string name="sftp_saved">Saved safely via atomic rename</string>
+    <string name="sftp_not_connected">Open an SSH session first to browse files over SFTP.</string>
+
+    <string name="vault_keychain">Keychain</string>
+    <string name="vault_snippets">Snippets</string>
+    <string name="vault_forwarding">Forwarding</string>
+    <string name="generate_ed25519">Generate Ed25519 Key</string>
+    <string name="copy_pubkey">Copy Pubkey</string>
+    <string name="pubkey_copied">Public key copied</string>
+    <string name="key_generated">Generated new Ed25519 key via Rust core</string>
+    <string name="run">Run</string>
+    <string name="status_active">Active</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="passwords_header">Passwords</string>
+
+    <string name="cloud_title">Orbit Cloud Sync</string>
+    <string name="cloud_signed_out">Local hosts and keychain work offline without an account.</string>
+    <string name="cloud_billing_note">Account plans and team administration are managed on desktop or web.</string>
+    <string name="security_title">Security &amp; Privacy</string>
+    <string name="lock_now">Lock App Now</string>
+    <string name="lock_now_sub">Auto-lock on idle · clears sensitive view state</string>
+    <string name="biometric_unlock">Biometric Unlock</string>
+    <string name="biometric_sub">Unlock primary workspace with device biometrics</string>
+    <string name="flag_secure_title">Screen Capture Guard (FLAG_SECURE)</string>
+    <string name="flag_secure_sub">Enabled; blocks screenshots and screen recording</string>
+    <string name="pinned_keys_title">Pinned Host Keys</string>
+    <string name="pinned_keys_count">%1$d hosts pinned (hard-block on change)</string>
+    <string name="duress_title">Duress Password &amp; Alternate Space</string>
+    <string name="duress_sub">Disconnects active sessions and opens an isolated workspace</string>
+    <string name="appearance_title">Terminal &amp; Core</string>
+    <string name="font_size_label">Default Font Size</string>
+    <string name="core_version_label">Rust SSH Core</string>
+
+    <string name="lock_title">Enter Lock Password</string>
+    <string name="lock_desc">Unlock your local OrbitSSH workspace</string>
+    <string name="lock_hint">Enter password</string>
+    <string name="unlock">Unlock</string>
+    <string name="lock_error">Incorrect password. Try again.</string>
+
+    <string name="notif_channel_name">Active SSH Sessions</string>
+    <string name="notif_title">OrbitSSH Sessions Active</string>
+    <string name="notif_text">%1$d active SSH session(s)</string>
+    <string name="brand_desc">OrbitSSH logo</string>
+</resources>

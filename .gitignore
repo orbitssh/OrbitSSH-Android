@@ -1,0 +1,20 @@
+# Android / Gradle
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Rust build output & generated Android native binaries
+rust/target/
+core/bridge/src/main/jniLibs/
+core/bridge/src/main/java/uniffi/
+
+# Local captures & logs
+*.log
