@@ -1,9 +1,14 @@
 package com.orbitssh.mobile.ui
 
+import android.content.Context
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.orbitssh.core.bridge.HostKeyApproval
 import com.orbitssh.core.bridge.OrbitCoreBridge
-import com.orbitssh.core.model.ForwardType
+import com.orbitssh.core.bridge.SshCredential
+import com.orbitssh.core.model.AppPreferences
 import com.orbitssh.core.model.HostFilter
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostKeyTrustOutcome
@@ -16,12 +21,25 @@ import com.orbitssh.core.model.PortForwardRule
 import com.orbitssh.core.model.SnippetItem
 import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.core.model.VaultSection
-import com.orbitssh.core.model.WorkspaceSpace
+import com.orbitssh.core.storage.AppLockVerifier
+import com.orbitssh.core.storage.SqliteVaultStorage
+import com.orbitssh.core.storage.UnlockMatch
+import com.orbitssh.core.storage.VaultStorage
+import com.orbitssh.service.session.AndroidSessionRepository
+import com.orbitssh.service.session.LiveSshSession
+import com.orbitssh.service.session.SessionRepository
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import uniffi.orbitssh_core.HostKeyDecision
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 enum class MainTab {
@@ -31,11 +49,36 @@ enum class MainTab {
     SETTINGS,
 }
 
+data class PendingConnectRequest(
+    val host: HostProfile,
+    val openSftp: Boolean,
+    val jumpHost: HostProfile?,
+)
+
+data class PendingTofuState(
+    val host: String,
+    val port: Int,
+    val trustKey: String,
+    val algorithm: String,
+    val fingerprintSha256: String,
+    internal val decision: CompletableDeferred<HostKeyDecision>,
+)
+
+data class KeyChangedAlertState(
+    val host: String,
+    val port: Int,
+    val pinnedFingerprint: String,
+    val actualFingerprint: String,
+)
+
 data class OrbitUiState(
+    val vaultLoaded: Boolean = false,
     val currentTab: MainTab = MainTab.HOSTS,
     val workspaceLocked: Boolean = false,
     val alternateWorkspaceActive: Boolean = false,
-    val hostSpace: WorkspaceSpace = WorkspaceSpace.PERSONAL,
+    val hasPrimaryLockPassword: Boolean = false,
+    val hasDuressPassword: Boolean = false,
+    val autoLockTimeoutSeconds: Int = 60,
     val hostFilter: HostFilter = HostFilter.ALL,
     val hostGroup: HostGroup = HostGroup.ALL,
     val hostQuery: String = "",
@@ -48,120 +91,326 @@ data class OrbitUiState(
     val forwards: List<PortForwardRule> = emptyList(),
     val terminalTheme: TerminalThemeId = TerminalThemeId.MIDNIGHT,
     val terminalFontSizeSp: Int = 13,
-    val biometricEnabled: Boolean = true,
+    val biometricEnabled: Boolean = false,
     val coreVersion: String = "...",
     val generatingKey: Boolean = false,
     val activeSessionId: String? = null,
     val activeSessionSftpMode: Boolean = false,
+    val pendingConnect: PendingConnectRequest? = null,
+    val connectBusy: Boolean = false,
+    val connectError: String? = null,
+    val tofuPrompt: PendingTofuState? = null,
+    val keyChangedAlert: KeyChangedAlertState? = null,
     val bannerMessage: String? = null,
 ) {
     val visibleHosts: List<HostProfile>
         get() = if (alternateWorkspaceActive) {
             emptyList()
         } else {
-            HostPolicy.filterHosts(hosts, hostSpace, hostFilter, hostGroup, hostQuery)
+            HostPolicy.filterHosts(hosts, hostFilter, hostGroup, hostQuery)
         }
 }
 
 class OrbitViewModel(
+    private val storage: VaultStorage,
+    private val sessionRepo: SessionRepository,
     private val coreBridge: OrbitCoreBridge = OrbitCoreBridge(),
+    private val clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+    ioDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(
-        OrbitUiState(
-            coreVersion = coreBridge.getCoreVersion(),
-            hosts = defaultSampleHosts(),
-            knownHostPins = defaultSamplePins(),
-            keys = defaultSampleKeys(),
-            passwords = defaultSamplePasswords(),
-            snippets = defaultSampleSnippets(),
-            forwards = defaultSampleForwards(),
-        ),
-    )
+    private val _state = MutableStateFlow(OrbitUiState())
     val state: StateFlow<OrbitUiState> = _state.asStateFlow()
 
-    fun selectTab(tab: MainTab) = _state.update { it.copy(currentTab = tab) }
+    val sessions: StateFlow<List<LiveSshSession>> = sessionRepo.sessions
+    val activeForwards: StateFlow<Map<String, Int>> = sessionRepo.activeForwards
 
-    fun toggleHostSpace() = _state.update {
-        it.copy(
-            hostSpace = if (it.hostSpace == WorkspaceSpace.PERSONAL) WorkspaceSpace.TEAM else WorkspaceSpace.PERSONAL,
-            hostGroup = HostGroup.ALL,
-        )
-    }
+    private var backgroundedAtElapsedMs: Long? = null
 
-    fun setHostFilter(filter: HostFilter) = _state.update { it.copy(hostFilter = filter) }
-
-    fun setHostGroup(group: HostGroup) = _state.update { it.copy(hostGroup = group) }
-
-    fun setHostQuery(query: String) = _state.update { it.copy(hostQuery = query) }
-
-    fun toggleFavorite(hostId: String) = _state.update { s ->
-        s.copy(hosts = s.hosts.map { if (it.id == hostId) it.copy(favorite = !it.favorite) else it })
-    }
-
-    fun saveHost(host: HostProfile) = _state.update { s ->
-        val exists = s.hosts.any { it.id == host.id }
-        val updated = if (exists) {
-            s.hosts.map { if (it.id == host.id) host else it }
-        } else {
-            listOf(host) + s.hosts
+    init {
+        viewModelScope.launch(ioDispatcher) {
+            val snap = storage.loadSnapshot()
+            _state.update {
+                it.copy(
+                    vaultLoaded = true,
+                    hosts = snap.hosts,
+                    knownHostPins = snap.knownHostPins,
+                    keys = snap.keys,
+                    passwords = snap.passwords,
+                    snippets = snap.snippets,
+                    forwards = snap.forwards,
+                    terminalTheme = snap.preferences.terminalTheme,
+                    terminalFontSizeSp = snap.preferences.terminalFontSizeSp,
+                    biometricEnabled = snap.preferences.biometricEnabled,
+                    autoLockTimeoutSeconds = snap.preferences.autoLockTimeoutSeconds,
+                    hasPrimaryLockPassword = snap.hasPrimaryLockPassword,
+                    hasDuressPassword = snap.hasDuressPassword,
+                    workspaceLocked = snap.hasPrimaryLockPassword,
+                )
+            }
         }
-        s.copy(hosts = updated)
+        viewModelScope.launch(ioDispatcher) {
+            val ver = coreBridge.loadCoreVersion()
+            _state.update { it.copy(coreVersion = ver) }
+        }
     }
 
-    fun deleteHost(hostId: String) = _state.update { s ->
-        s.copy(hosts = s.hosts.filterNot { it.id == hostId })
+    fun bindSessions() = sessionRepo.bind()
+    fun unbindSessions() = sessionRepo.unbind()
+
+    fun onAppBackgrounded() {
+        backgroundedAtElapsedMs = clockElapsedMs()
     }
 
-    fun markHostConnected(hostId: String, timestamp: Long = System.currentTimeMillis()) = _state.update { s ->
-        s.copy(hosts = s.hosts.map { if (it.id == hostId) it.copy(lastConnectedAt = timestamp) else it })
+    fun onAppForegrounded() {
+        val bgAt = backgroundedAtElapsedMs ?: return
+        backgroundedAtElapsedMs = null
+        val s = _state.value
+        if (s.hasPrimaryLockPassword && !s.workspaceLocked) {
+            val elapsedMs = clockElapsedMs() - bgAt
+            if (elapsedMs >= s.autoLockTimeoutSeconds * 1_000L) {
+                lockWorkspace()
+            }
+        }
+    }
+
+    fun selectTab(tab: MainTab) = _state.update { it.copy(currentTab = tab) }
+    fun setHostFilter(filter: HostFilter) = _state.update { it.copy(hostFilter = filter) }
+    fun setHostGroup(group: HostGroup) = _state.update { it.copy(hostGroup = group) }
+    fun setHostQuery(query: String) = _state.update { it.copy(hostQuery = query) }
+    fun clearBanner() = _state.update { it.copy(bannerMessage = null) }
+    fun postBanner(msg: String) = _state.update { it.copy(bannerMessage = msg) }
+
+    fun toggleFavorite(hostId: String) {
+        val target = _state.value.hosts.firstOrNull { it.id == hostId } ?: return
+        val updated = target.copy(favorite = !target.favorite)
+        saveHost(updated)
+    }
+
+    fun saveHost(host: HostProfile) {
+        _state.update { s ->
+            val exists = s.hosts.any { it.id == host.id }
+            val next = if (exists) s.hosts.map { if (it.id == host.id) host else it } else listOf(host) + s.hosts
+            s.copy(hosts = next)
+        }
+        viewModelScope.launch { storage.upsertHost(host) }
+    }
+
+    fun deleteHost(hostId: String) {
+        sessionRepo.sessions.value.filter { it.host.id == hostId }.forEach {
+            sessionRepo.closeSession(it.id)
+        }
+        _state.update { s ->
+            s.copy(
+                hosts = s.hosts.filterNot { it.id == hostId }
+                    .map { if (it.jumpHostId == hostId) it.copy(jumpHostId = null) else it },
+                forwards = s.forwards.filterNot { it.hostId == hostId },
+            )
+        }
+        viewModelScope.launch { storage.deleteHost(hostId) }
+    }
+
+    fun createNewHost(
+        name: String,
+        hostname: String,
+        port: Int,
+        username: String,
+        group: HostGroup,
+        tagsCsv: String,
+        authKeyId: String?,
+        authPasswordId: String?,
+        jumpHostId: String?,
+    ): HostProfile {
+        val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        return HostProfile(
+            id = "h-${UUID.randomUUID()}",
+            name = name.trim().ifEmpty { hostname.trim() },
+            hostname = hostname.trim(),
+            port = port,
+            username = username.trim(),
+            group = group,
+            tags = tags,
+            authKeyId = authKeyId,
+            authPasswordId = authPasswordId,
+            jumpHostId = jumpHostId,
+        )
     }
 
     fun checkHostKey(trustKey: String, fingerprintSha256: String): HostKeyTrustOutcome {
         return HostPolicy.evaluateHostKey(_state.value.knownHostPins, trustKey, fingerprintSha256)
     }
 
-    fun pinHostKey(trustKey: String, algorithm: String, fingerprintSha256: String) = _state.update { s ->
-        s.copy(
-            knownHostPins = s.knownHostPins + (
-                trustKey to KnownHostPin(trustKey, algorithm, fingerprintSha256)
-            ),
-        )
+    fun pinHostKey(trustKey: String, algorithm: String, fingerprintSha256: String) {
+        val pin = KnownHostPin(trustKey, algorithm, fingerprintSha256, System.currentTimeMillis())
+        _state.update { s -> s.copy(knownHostPins = s.knownHostPins + (trustKey to pin)) }
+        viewModelScope.launch { storage.pinHostKey(pin) }
     }
 
-    fun selectVaultSection(section: VaultSection) = _state.update { it.copy(vaultSection = section) }
+    fun revokeHostPin(trustKey: String) {
+        _state.update { s -> s.copy(knownHostPins = s.knownHostPins - trustKey) }
+        viewModelScope.launch { storage.deleteHostPin(trustKey) }
+    }
 
-    fun generateEd25519Key(onSuccess: (KeychainKey) -> Unit = {}) {
-        if (_state.value.generatingKey) return
-        _state.update { it.copy(generatingKey = true) }
+    // ---- Connection & Async TOFU Orchestration ----
+
+    fun beginConnectHost(host: HostProfile, openSftp: Boolean) {
+        val jump = host.jumpHostId?.let { jId ->
+            _state.value.hosts.firstOrNull { it.id == jId && it.id != host.id }
+        }
+        _state.update {
+            it.copy(
+                pendingConnect = PendingConnectRequest(host, openSftp, jump),
+                connectBusy = false,
+                connectError = null,
+            )
+        }
+    }
+
+    fun dismissConnectDialog() {
+        if (_state.value.connectBusy) return
+        _state.update { it.copy(pendingConnect = null, connectError = null) }
+    }
+
+    fun submitConnect(
+        secretInput: String,
+        jumpSecretInput: String,
+        fallbackErrorMessage: String,
+    ) {
+        val req = _state.value.pendingConnect ?: return
+        if (_state.value.connectBusy) return
+        _state.update { it.copy(connectBusy = true, connectError = null) }
+
+        val mainChars = secretInput.toCharArray()
+        val jumpChars = jumpSecretInput.toCharArray()
+
         viewModelScope.launch {
-            runCatching {
-                val index = _state.value.keys.size + 1
-                coreBridge.generateEd25519(name = "android-ed25519-$index", comment = "android@orbitssh")
-            }.onSuccess { generated ->
-                _state.update { s ->
-                    s.copy(keys = listOf(generated) + s.keys, generatingKey = false)
+            var mainCred: SshCredential? = null
+            var jumpCred: SshCredential? = null
+            try {
+                mainCred = resolveCredentialForHost(req.host, mainChars)
+                if (req.jumpHost != null) {
+                    jumpCred = resolveCredentialForHost(req.jumpHost, jumpChars)
                 }
-                onSuccess(generated)
-            }.onFailure { err ->
-                _state.update { s ->
-                    s.copy(generatingKey = false, bannerMessage = err.message)
+
+                val approval = object : HostKeyApproval {
+                    override suspend fun verify(
+                        host: String,
+                        port: Int,
+                        algorithm: String,
+                        fingerprintSha256: String,
+                    ): HostKeyDecision {
+                        val trustKey = HostPolicy.canonicalTrustKey(host, port)
+                        return when (checkHostKey(trustKey, fingerprintSha256)) {
+                            HostKeyTrustOutcome.MATCHED_PIN -> HostKeyDecision.ACCEPT
+                            HostKeyTrustOutcome.KEY_CHANGED_BLOCKED -> {
+                                val pinned = _state.value.knownHostPins[trustKey]?.fingerprintSha256.orEmpty()
+                                _state.update {
+                                    it.copy(
+                                        keyChangedAlert = KeyChangedAlertState(
+                                            host = host,
+                                            port = port,
+                                            pinnedFingerprint = pinned,
+                                            actualFingerprint = fingerprintSha256,
+                                        ),
+                                    )
+                                }
+                                HostKeyDecision.CHANGED
+                            }
+                            HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION -> {
+                                val deferred = CompletableDeferred<HostKeyDecision>()
+                                _state.update {
+                                    it.copy(
+                                        tofuPrompt = PendingTofuState(
+                                            host = host,
+                                            port = port,
+                                            trustKey = trustKey,
+                                            algorithm = algorithm,
+                                            fingerprintSha256 = fingerprintSha256,
+                                            decision = deferred,
+                                        ),
+                                    )
+                                }
+                                deferred.await()
+                            }
+                        }
+                    }
                 }
+
+                val live = sessionRepo.connectAndOpenSession(
+                    host = req.host,
+                    credential = mainCred,
+                    approval = approval,
+                    theme = _state.value.terminalTheme,
+                    jumpHost = req.jumpHost,
+                    jumpCredential = jumpCred,
+                )
+                val now = System.currentTimeMillis()
+                storage.markHostConnected(req.host.id, now)
+                _state.update { s ->
+                    s.copy(
+                        hosts = s.hosts.map { if (it.id == req.host.id) it.copy(lastConnectedAt = now) else it },
+                        connectBusy = false,
+                        pendingConnect = null,
+                        connectError = null,
+                        activeSessionId = live.id,
+                        activeSessionSftpMode = req.openSftp,
+                        currentTab = MainTab.SESSIONS,
+                    )
+                }
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        connectBusy = false,
+                        connectError = err.message?.takeIf(String::isNotBlank) ?: fallbackErrorMessage,
+                    )
+                }
+            } finally {
+                mainChars.fill('\u0000')
+                jumpChars.fill('\u0000')
+                mainCred?.close()
+                jumpCred?.close()
             }
         }
     }
 
-    fun toggleForward(ruleId: String) = _state.update { s ->
-        s.copy(forwards = s.forwards.map { if (it.id == ruleId) it.copy(enabled = !it.enabled) else it })
+    private suspend fun resolveCredentialForHost(host: HostProfile, inputChars: CharArray): SshCredential {
+        val keyId = host.authKeyId
+        if (keyId != null) {
+            val pemBytes = storage.readPrivateKeyUtf8(keyId)
+                ?: throw IllegalStateException("Saved SSH key not found")
+            val passBytes = if (inputChars.isNotEmpty()) charsToUtf8Bytes(inputChars) else null
+            return SshCredential.PrivateKey(pemBytes, passBytes)
+        }
+        if (inputChars.isNotEmpty()) {
+            return SshCredential.Password(charsToUtf8Bytes(inputChars))
+        }
+        val pwdId = host.authPasswordId
+        if (pwdId != null) {
+            val savedBytes = storage.readPasswordUtf8(pwdId)
+                ?: throw IllegalStateException("Saved password not found")
+            return SshCredential.Password(savedBytes)
+        }
+        throw IllegalArgumentException("SSH password or private key is required")
     }
 
-    fun setTerminalTheme(theme: TerminalThemeId) = _state.update { it.copy(terminalTheme = theme) }
-
-    fun adjustFontSize(delta: Int) = _state.update { s ->
-        s.copy(terminalFontSizeSp = (s.terminalFontSizeSp + delta).coerceIn(10, 22))
+    fun acceptTofu() {
+        val tofu = _state.value.tofuPrompt ?: return
+        pinHostKey(tofu.trustKey, tofu.algorithm, tofu.fingerprintSha256)
+        _state.update { it.copy(tofuPrompt = null) }
+        tofu.decision.complete(HostKeyDecision.ACCEPT)
     }
 
-    fun setBiometricEnabled(enabled: Boolean) = _state.update { it.copy(biometricEnabled = enabled) }
+    fun rejectTofu() {
+        val tofu = _state.value.tofuPrompt ?: return
+        _state.update { it.copy(tofuPrompt = null) }
+        tofu.decision.complete(HostKeyDecision.REJECT)
+    }
+
+    fun dismissKeyChangedAlert() {
+        _state.update { it.copy(keyChangedAlert = null) }
+    }
+
+    // ---- Sessions & SFTP ----
 
     fun setActiveSession(sessionId: String?, sftpMode: Boolean = false) = _state.update {
         it.copy(
@@ -171,77 +420,380 @@ class OrbitViewModel(
         )
     }
 
+    fun closeSession(sessionId: String) {
+        val remainingNext = sessions.value.firstOrNull { it.id != sessionId }?.id
+        sessionRepo.closeSession(sessionId)
+        if (_state.value.activeSessionId == sessionId) {
+            _state.update { it.copy(activeSessionId = remainingNext, activeSessionSftpMode = false) }
+        }
+    }
+
     fun toggleSftpMode() = _state.update { it.copy(activeSessionSftpMode = !it.activeSessionSftpMode) }
 
-    fun lockWorkspace() = _state.update { it.copy(workspaceLocked = true) }
-
-    fun unlockWithPrimary() = _state.update {
-        it.copy(workspaceLocked = false, alternateWorkspaceActive = false)
+    fun sendSnippetToActiveSession(snippet: SnippetItem, noSessionMessage: String) {
+        val targetId = _state.value.activeSessionId ?: sessions.value.firstOrNull()?.id
+        if (targetId == null) {
+            postBanner(noSessionMessage)
+        } else {
+            sessionRepo.sendTextToSession(targetId, "${snippet.command}\r")
+            setActiveSession(targetId, false)
+        }
     }
 
-    fun unlockWithAlternate() = _state.update {
-        it.copy(
-            workspaceLocked = false,
-            alternateWorkspaceActive = true,
-            activeSessionId = null,
-            activeSessionSftpMode = false,
-            currentTab = MainTab.HOSTS,
+    suspend fun loadSftp(sessionId: String, path: String?) = sessionRepo.openOrRefreshSftp(sessionId, path)
+    suspend fun readSftpFile(sessionId: String, path: String) = sessionRepo.readSftpText(sessionId, path)
+    suspend fun saveSftpFile(sessionId: String, path: String, content: String) =
+        sessionRepo.saveSftpTextAtomic(sessionId, path, content)
+    suspend fun createSftpDir(sessionId: String, parentPath: String, name: String) =
+        sessionRepo.createSftpDir(sessionId, parentPath, name)
+
+    // ---- Vault: Keys, Passwords, Snippets, Local Port Forwarding ----
+
+    fun selectVaultSection(section: VaultSection) = _state.update { it.copy(vaultSection = section) }
+
+    fun generateEd25519Key(successMessage: String) {
+        if (_state.value.generatingKey) return
+        _state.update { it.copy(generatingKey = true) }
+        viewModelScope.launch {
+            runCatching {
+                val index = _state.value.keys.size + 1
+                coreBridge.generateEd25519(name = "android-ed25519-$index", comment = "android@orbitssh").use { gen ->
+                    storage.saveKey(gen.metadata, gen.privateKeyUtf8)
+                    gen.metadata
+                }
+            }.onSuccess { meta ->
+                _state.update { s ->
+                    s.copy(
+                        keys = listOf(meta) + s.keys,
+                        generatingKey = false,
+                        bannerMessage = successMessage,
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { s -> s.copy(generatingKey = false, bannerMessage = err.message) }
+            }
+        }
+    }
+
+    fun importPrivateKey(name: String, pemText: String, passphraseText: String, successMessage: String) {
+        val pemChars = pemText.trim().toCharArray()
+        val passChars = passphraseText.toCharArray()
+        viewModelScope.launch {
+            val pemBytes = charsToUtf8Bytes(pemChars)
+            val passBytes = if (passChars.isNotEmpty()) charsToUtf8Bytes(passChars) else null
+            pemChars.fill('\u0000')
+            passChars.fill('\u0000')
+            try {
+                val meta = coreBridge.inspectAndBuildKeyMetadata(
+                    name = name.trim().ifEmpty { "imported-key-${_state.value.keys.size + 1}" },
+                    pemUtf8 = pemBytes,
+                    passphraseUtf8 = passBytes,
+                )
+                storage.saveKey(meta, pemBytes)
+                _state.update { s ->
+                    s.copy(keys = listOf(meta) + s.keys, bannerMessage = successMessage)
+                }
+            } catch (err: Throwable) {
+                _state.update { it.copy(bannerMessage = err.message) }
+            } finally {
+                pemBytes.fill(0)
+                passBytes?.fill(0)
+            }
+        }
+    }
+
+    fun deleteKey(keyId: String) {
+        _state.update { s ->
+            s.copy(
+                keys = s.keys.filterNot { it.id == keyId },
+                hosts = s.hosts.map { if (it.authKeyId == keyId) it.copy(authKeyId = null) else it },
+            )
+        }
+        viewModelScope.launch { storage.deleteKey(keyId) }
+    }
+
+    fun savePasswordCredential(label: String, username: String, rawPassword: String, successMessage: String) {
+        val chars = rawPassword.toCharArray()
+        if (chars.isEmpty()) return
+        viewModelScope.launch {
+            val bytes = charsToUtf8Bytes(chars)
+            chars.fill('\u0000')
+            try {
+                val meta = KeychainPassword(
+                    id = "p-${UUID.randomUUID()}",
+                    name = label.trim().ifEmpty { "$username-password" },
+                    username = username.trim(),
+                    updatedAtEpochMs = System.currentTimeMillis(),
+                )
+                storage.savePassword(meta, bytes)
+                _state.update { s ->
+                    s.copy(passwords = listOf(meta) + s.passwords, bannerMessage = successMessage)
+                }
+            } finally {
+                bytes.fill(0)
+            }
+        }
+    }
+
+    fun deletePasswordCredential(passwordId: String) {
+        _state.update { s ->
+            s.copy(
+                passwords = s.passwords.filterNot { it.id == passwordId },
+                hosts = s.hosts.map { if (it.authPasswordId == passwordId) it.copy(authPasswordId = null) else it },
+            )
+        }
+        viewModelScope.launch { storage.deletePassword(passwordId) }
+    }
+
+    fun addSnippet(title: String, category: String, command: String) {
+        val cleanCmd = command.trim()
+        if (cleanCmd.isEmpty()) return
+        val item = SnippetItem(
+            id = "sn-${UUID.randomUUID()}",
+            title = title.trim().ifEmpty { cleanCmd.take(24) },
+            category = category.trim().ifEmpty { "Shell" },
+            command = cleanCmd,
         )
+        _state.update { s -> s.copy(snippets = s.snippets + item) }
+        viewModelScope.launch { storage.upsertSnippet(item) }
     }
 
-    fun clearBanner() = _state.update { it.copy(bannerMessage = null) }
+    fun deleteSnippet(snippetId: String) {
+        _state.update { s -> s.copy(snippets = s.snippets.filterNot { it.id == snippetId }) }
+        viewModelScope.launch { storage.deleteSnippet(snippetId) }
+    }
 
-    fun createNewHost(
+    fun addLocalForwardRule(
         name: String,
-        hostname: String,
-        port: Int,
-        username: String,
-        group: HostGroup,
-        authKeyId: String?,
-        jumpHostLabel: String?,
-    ): HostProfile {
-        return HostProfile(
-            id = "h-${UUID.randomUUID()}",
-            name = name.trim().ifEmpty { hostname.trim() },
-            hostname = hostname.trim(),
-            port = port,
-            username = username.trim(),
-            group = group,
-            authKeyId = authKeyId,
-            jumpHostLabel = jumpHostLabel?.trim()?.takeIf { it.isNotEmpty() },
-            space = _state.value.hostSpace,
+        hostId: String,
+        bindHost: String,
+        localPort: Int,
+        remoteHost: String,
+        remotePort: Int,
+    ) {
+        if (!HostPolicy.isValidLocalForward(bindHost, localPort, remoteHost, remotePort)) return
+        val rule = PortForwardRule(
+            id = "f-${UUID.randomUUID()}",
+            name = name.trim().ifEmpty { "local-$localPort" },
+            hostId = hostId,
+            bindHost = bindHost.trim(),
+            localPort = localPort,
+            remoteHost = remoteHost.trim(),
+            remotePort = remotePort,
         )
+        _state.update { s -> s.copy(forwards = listOf(rule) + s.forwards) }
+        viewModelScope.launch { storage.upsertForward(rule) }
     }
 
-    private companion object {
-        fun defaultSampleHosts(): List<HostProfile> = listOf(
-            HostProfile("h1", "prod-api-01", "10.20.1.14", 22, "ops", HostGroup.PRODUCTION, listOf("api", "eu"), favorite = true, lastConnectedAt = 100L),
-            HostProfile("h2", "k8s-master-hk", "43.132.88.21", 2222, "root", HostGroup.PRODUCTION, listOf("k8s", "hk"), favorite = true, lastConnectedAt = 200L),
-            HostProfile("h3", "db-replica-02", "10.20.4.55", 22, "postgres", HostGroup.DATABASE, listOf("pg"), favorite = false, jumpHostLabel = "bastion-hk"),
-            HostProfile("h4", "edge-gw-tokyo", "172.104.92.11", 22, "admin", HostGroup.EDGE, listOf("nginx", "jp")),
-            HostProfile("t1", "core-ingress-01", "10.88.0.10", 22, "sre", HostGroup.PRODUCTION, listOf("team"), favorite = true, jumpHostLabel = "bastion-hk", space = WorkspaceSpace.TEAM),
+    fun deleteForwardRule(ruleId: String) {
+        sessionRepo.stopLocalForward(ruleId)
+        _state.update { s -> s.copy(forwards = s.forwards.filterNot { it.id == ruleId }) }
+        viewModelScope.launch { storage.deleteForward(ruleId) }
+    }
+
+    fun toggleForward(
+        rule: PortForwardRule,
+        needSessionMessageFmt: (String) -> String,
+        startedMessageFmt: (Int) -> String,
+    ) {
+        if (activeForwards.value.containsKey(rule.id)) {
+            sessionRepo.stopLocalForward(rule.id)
+            return
+        }
+        val hostName = _state.value.hosts.firstOrNull { it.id == rule.hostId }?.name ?: rule.hostId
+        viewModelScope.launch {
+            sessionRepo.startLocalForward(rule)
+                .onSuccess { boundPort ->
+                    postBanner(startedMessageFmt(boundPort))
+                }
+                .onFailure { err ->
+                    val msg = if (err.message == "NO_ACTIVE_SESSION_FOR_HOST") {
+                        needSessionMessageFmt(hostName)
+                    } else {
+                        err.message ?: "Forward failed"
+                    }
+                    postBanner(msg)
+                }
+        }
+    }
+
+    // ---- Preferences, App Lock, Biometric & Duress Workspace ----
+
+    fun setTerminalTheme(theme: TerminalThemeId) {
+        _state.update { it.copy(terminalTheme = theme) }
+        sessionRepo.applyThemeToAll(theme)
+        persistCurrentPrefs()
+    }
+
+    fun adjustFontSize(delta: Int) {
+        _state.update { s ->
+            s.copy(terminalFontSizeSp = (s.terminalFontSizeSp + delta).coerceIn(10, 22))
+        }
+        persistCurrentPrefs()
+    }
+
+    fun setBiometricEnabled(enabled: Boolean, unavailableMessage: String, deviceCanAuthenticate: Boolean) {
+        if (enabled && (!_state.value.hasPrimaryLockPassword || !deviceCanAuthenticate)) {
+            postBanner(unavailableMessage)
+            return
+        }
+        _state.update { it.copy(biometricEnabled = enabled) }
+        persistCurrentPrefs()
+    }
+
+    fun configurePrimaryLockPassword(rawPassword: String, minCharsMessage: String, savedMessage: String) {
+        val chars = rawPassword.toCharArray()
+        if (chars.size < AppLockVerifier.MIN_PASSWORD_CHARS) {
+            chars.fill('\u0000')
+            postBanner(minCharsMessage)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                storage.setPrimaryLockPassword(chars)
+                _state.update {
+                    it.copy(hasPrimaryLockPassword = true, bannerMessage = savedMessage)
+                }
+            } catch (err: Throwable) {
+                postBanner(err.message ?: minCharsMessage)
+            } finally {
+                chars.fill('\u0000')
+            }
+        }
+    }
+
+    fun disableAppLock(clearedMessage: String) {
+        viewModelScope.launch {
+            storage.clearAllLockPasswords()
+            _state.update {
+                it.copy(
+                    hasPrimaryLockPassword = false,
+                    hasDuressPassword = false,
+                    biometricEnabled = false,
+                    workspaceLocked = false,
+                    alternateWorkspaceActive = false,
+                    bannerMessage = clearedMessage,
+                )
+            }
+        }
+    }
+
+    fun configureDuressPassword(rawPassword: String, minCharsMessage: String, savedMessage: String) {
+        val chars = rawPassword.toCharArray()
+        if (chars.size < AppLockVerifier.MIN_PASSWORD_CHARS) {
+            chars.fill('\u0000')
+            postBanner(minCharsMessage)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                storage.setDuressPassword(chars)
+                _state.update {
+                    it.copy(hasDuressPassword = true, bannerMessage = savedMessage)
+                }
+            } catch (err: Throwable) {
+                postBanner(err.message ?: minCharsMessage)
+            } finally {
+                chars.fill('\u0000')
+            }
+        }
+    }
+
+    fun removeDuressPassword(clearedMessage: String) {
+        viewModelScope.launch {
+            storage.clearDuressPassword()
+            _state.update { it.copy(hasDuressPassword = false, bannerMessage = clearedMessage) }
+        }
+    }
+
+    fun lockWorkspace(missingPasswordMessage: String? = null) {
+        if (!_state.value.hasPrimaryLockPassword) {
+            if (missingPasswordMessage != null) postBanner(missingPasswordMessage)
+            return
+        }
+        _state.update {
+            it.copy(
+                workspaceLocked = true,
+                pendingConnect = null,
+                connectError = null,
+            )
+        }
+    }
+
+    fun unlockWithPassword(attempt: String, onInvalid: () -> Unit) {
+        val chars = attempt.toCharArray()
+        if (chars.isEmpty()) {
+            onInvalid()
+            return
+        }
+        viewModelScope.launch {
+            val outcome = try {
+                storage.verifyUnlockPassword(chars)
+            } finally {
+                chars.fill('\u0000')
+            }
+            when (outcome) {
+                UnlockMatch.PRIMARY -> unlockWithPrimary()
+                UnlockMatch.DURESS -> enterDuressWorkspace()
+                UnlockMatch.INVALID -> onInvalid()
+            }
+        }
+    }
+
+    fun unlockWithPrimary() {
+        _state.update { it.copy(workspaceLocked = false, alternateWorkspaceActive = false) }
+    }
+
+    fun enterDuressWorkspace() {
+        sessionRepo.disconnectAll()
+        _state.update {
+            it.copy(
+                workspaceLocked = false,
+                alternateWorkspaceActive = true,
+                activeSessionId = null,
+                activeSessionSftpMode = false,
+                pendingConnect = null,
+                tofuPrompt = null,
+                keyChangedAlert = null,
+                currentTab = MainTab.HOSTS,
+            )
+        }
+    }
+
+    private fun persistCurrentPrefs() {
+        val s = _state.value
+        val prefs = AppPreferences(
+            terminalTheme = s.terminalTheme,
+            terminalFontSizeSp = s.terminalFontSizeSp,
+            biometricEnabled = s.biometricEnabled,
+            autoLockTimeoutSeconds = s.autoLockTimeoutSeconds,
         )
+        viewModelScope.launch { storage.savePreferences(prefs) }
+    }
 
-        fun defaultSamplePins(): Map<String, KnownHostPin> = mapOf(
-            "[10.20.1.14]:22" to KnownHostPin("[10.20.1.14]:22", "ssh-ed25519", "SHA256:9xK2vQp7mR8nL4tY6wZ1bC3dF5gH0jN2eA7uP9qS000"),
-            "[43.132.88.21]:2222" to KnownHostPin("[43.132.88.21]:2222", "ssh-ed25519", "SHA256:4bM9nJ2kL8pQ5rT1vW3xY7zA0cD6eF2gH8iK4mN0000"),
-        )
+    companion object {
+        fun charsToUtf8Bytes(chars: CharArray): ByteArray {
+            if (chars.isEmpty()) return ByteArray(0)
+            val charBuf = CharBuffer.wrap(chars)
+            val byteBuf: ByteBuffer = StandardCharsets.UTF_8.encode(charBuf)
+            val out = ByteArray(byteBuf.remaining())
+            byteBuf.get(out)
+            if (byteBuf.hasArray()) {
+                byteBuf.array().fill(0)
+            }
+            return out
+        }
 
-        fun defaultSampleKeys(): List<KeychainKey> = emptyList()
-
-        fun defaultSamplePasswords(): List<KeychainPassword> = emptyList()
-
-        fun defaultSampleSnippets(): List<SnippetItem> = listOf(
-            SnippetItem("sn1", "Docker ps", "Docker", "docker ps --format \"table {{.Names}}\\t{{.Status}}\""),
-            SnippetItem("sn2", "Nginx error log", "Web", "tail -n 20 /var/log/nginx/error.log"),
-            SnippetItem("sn3", "Disk usage", "System", "df -h"),
-            SnippetItem("sn4", "System uptime", "System", "uptime"),
-        )
-
-        fun defaultSampleForwards(): List<PortForwardRule> = listOf(
-            PortForwardRule("f1", ForwardType.LOCAL, "127.0.0.1:5432 → db-replica-02:5432", "bastion-hk", enabled = false),
-            PortForwardRule("f2", ForwardType.DYNAMIC, "127.0.0.1:1080 (SOCKS5)", "edge-gw-tokyo", enabled = false),
-            PortForwardRule("f3", ForwardType.REMOTE, ":8080 → localhost:3000", "prod-api-01", enabled = false),
-        )
+        fun factory(context: Context): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                val appCtx = context.applicationContext
+                return OrbitViewModel(
+                    storage = SqliteVaultStorage(appCtx),
+                    sessionRepo = AndroidSessionRepository(appCtx),
+                    coreBridge = OrbitCoreBridge(),
+                ) as T
+            }
+        }
     }
 }

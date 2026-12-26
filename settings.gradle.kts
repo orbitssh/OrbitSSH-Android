@@ -30,5 +30,6 @@ rootProject.name = "OrbitSSH-Android"
 include(":app")
 include(":core:model")
 include(":core:bridge")
+include(":core:storage")
 include(":core:terminal")
 include(":service:session")

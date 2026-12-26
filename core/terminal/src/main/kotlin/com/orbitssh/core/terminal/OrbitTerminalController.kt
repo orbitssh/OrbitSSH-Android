@@ -123,6 +123,14 @@ class OrbitTerminalController(
         block(emulator)
     }
 
+    fun getTranscriptSnapshot(): String = synchronized(lock) {
+        emulator.screen.transcriptTextWithoutJoinedLines.trimEnd()
+    }
+
+    fun getWordAt(col: Int, row: Int): String = synchronized(lock) {
+        runCatching { emulator.screen.getWordAtLocation(col, row).orEmpty() }.getOrDefault("")
+    }
+
     fun resize(newCols: Int, newRows: Int, cellWidthPx: Int, cellHeightPx: Int) {
         val clampedCols = newCols.coerceIn(2, 500)
         val clampedRows = newRows.coerceIn(2, 300)

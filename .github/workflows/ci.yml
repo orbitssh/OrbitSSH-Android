@@ -11,9 +11,9 @@ permissions:
 
 jobs:
   rust-and-android:
-    name: test-lint-and-debug-apk
+    name: test-lint-apks-and-emulator-smoke
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       ANDROID_NDK_VERSION: "27.2.12479018"
     steps:
@@ -33,16 +33,18 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
-      - name: Cache Cargo
+      - name: Cache Cargo & Gradle
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: orbitssh-android-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
+            orbitssh-android-${{ runner.os }}-
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -59,34 +61,76 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$SDK/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit & end-to-end SSH/SFTP integration tests
         working-directory: rust
         run: cargo test --locked
 
-      - name: Build Rust Android libraries & UniFFI bindings
-        run: ./scripts/build-rust-android.sh --abis arm64-v8a,armeabi-v7a,x86_64
+      - name: Run Gradle unit tests, Lint, Debug APK & R8-minified Release APK (auto-builds Rust)
+        run: >-
+          ./gradlew --no-daemon --console=plain
+          :core:model:test
+          :core:storage:testDebugUnitTest
+          :core:terminal:testDebugUnitTest
+          :service:session:testDebugUnitTest
+          :app:testDebugUnitTest
+          :app:lintDebug
+          :app:assembleDebug
+          :app:assembleRelease
 
-      - name: Run Gradle tests, lint, and assemble debug APK
-        run: ./gradlew --no-daemon --console=plain :core:model:test :core:terminal:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-
-      - name: Verify APK signature and native libraries
+      - name: Verify Debug & Release APK native libraries, 16KB alignment, and signatures
         run: |
           set -euo pipefail
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK"
-          unzip -l "$APK" | grep "lib/arm64-v8a/liborbitssh_core.so"
-          unzip -l "$APK" | grep "lib/armeabi-v7a/liborbitssh_core.so"
-          unzip -l "$APK" | grep "lib/x86_64/liborbitssh_core.so"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$APK"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          for APK in "app/build/outputs/apk/debug/app-debug.apk" "app/build/outputs/apk/release/app-release.apk"; do
+            echo "=== Verifying $APK ==="
+            test -f "$APK"
+            unzip -l "$APK" | grep "lib/arm64-v8a/liborbitssh_core.so"
+            unzip -l "$APK" | grep "lib/armeabi-v7a/liborbitssh_core.so"
+            unzip -l "$APK" | grep "lib/x86_64/liborbitssh_core.so"
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$APK"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          done
           mkdir -p artifacts
-          cp "$APK" artifacts/OrbitSSH-android-debug.apk
-          (cd artifacts && sha256sum OrbitSSH-android-debug.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk artifacts/OrbitSSH-android-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk artifacts/OrbitSSH-android-release.apk
+          (cd artifacts && sha256sum OrbitSSH-android-debug.apk OrbitSSH-android-release.apk > SHA256SUMS.txt)
 
-      - name: Upload debug APK
+      - name: Enable KVM for Android emulator smoke test
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android emulator cold-start smoke test (Debug & R8 Release APKs)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            set -euo pipefail
+            for APK in "artifacts/OrbitSSH-android-debug.apk" "artifacts/OrbitSSH-android-release.apk"; do
+              echo "=== Smoke testing $APK ==="
+              adb uninstall com.orbitssh.mobile >/dev/null 2>&1 || true
+              adb logcat -c
+              adb install -r "$APK"
+              adb shell am start -W -n com.orbitssh.mobile/.MainActivity
+              sleep 6
+              PID="$(adb shell pidof com.orbitssh.mobile | tr -d '\r')"
+              echo "Running PID: $PID"
+              test -n "$PID"
+              CRASHES="$(adb logcat -d -b crash)"
+              if [ -n "$CRASHES" ]; then
+                echo "$CRASHES"
+                exit 1
+              fi
+            done
+
+      - name: Upload verified APKs
         uses: actions/upload-artifact@v4
         with:
-          name: OrbitSSH-Android-debug-${{ github.run_number }}
+          name: OrbitSSH-Android-apks-${{ github.run_number }}
           path: artifacts/
           if-no-files-found: error
           retention-days: 14

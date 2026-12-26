@@ -1,18 +1,15 @@
 package com.orbitssh.mobile
 
-import android.content.ComponentName
-import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -39,19 +36,19 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.orbitssh.core.bridge.HostKeyApproval
-import com.orbitssh.core.bridge.SshCredential
-import com.orbitssh.core.model.HostKeyTrustOutcome
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import com.orbitssh.core.model.HostProfile
+import com.orbitssh.mobile.security.BiometricUnlockHelper
 import com.orbitssh.mobile.ui.MainTab
 import com.orbitssh.mobile.ui.OrbitViewModel
 import com.orbitssh.mobile.ui.screens.ConnectAuthDialog
@@ -65,51 +62,13 @@ import com.orbitssh.mobile.ui.screens.TofuFingerprintDialog
 import com.orbitssh.mobile.ui.screens.VaultScreen
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
 import com.orbitssh.mobile.ui.theme.OrbitMidnightTheme
-import com.orbitssh.service.session.LiveSshSession
-import com.orbitssh.service.session.SshSessionService
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import uniffi.orbitssh_core.HostKeyDecision
 
-private data class PendingTofuPrompt(
-    val host: String,
-    val port: Int,
-    val trustKey: String,
-    val algorithm: String,
-    val fingerprintSha256: String,
-    val decision: CompletableDeferred<HostKeyDecision>,
-)
+class MainActivity : FragmentActivity() {
 
-private data class KeyChangedAlert(
-    val host: String,
-    val port: Int,
-    val pinnedFingerprint: String,
-    val actualFingerprint: String,
-)
-
-class MainActivity : ComponentActivity() {
-
-    private val viewModel: OrbitViewModel by viewModels()
-    private val serviceFlow = MutableStateFlow<SshSessionService?>(null)
-    private var bound = false
-
-    private val serviceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val binder = service as? SshSessionService.LocalBinder
-            serviceFlow.value = binder?.getService()
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            serviceFlow.value = null
-        }
-    }
+    private val viewModel: OrbitViewModel by viewModels { OrbitViewModel.factory(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Enforce screen capture protection across the entire app
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE,
@@ -122,8 +81,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             OrbitMidnightTheme {
                 OrbitAndroidApp(
+                    activity = this,
                     viewModel = viewModel,
-                    serviceFlow = serviceFlow,
                 )
             }
         }
@@ -131,49 +90,53 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val intent = Intent(this, SshSessionService::class.java)
-        bound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        viewModel.bindSessions()
+        viewModel.onAppForegrounded()
     }
 
     override fun onStop() {
-        if (bound) {
-            unbindService(serviceConnection)
-            bound = false
-        }
-        serviceFlow.value = null
+        viewModel.onAppBackgrounded()
+        viewModel.unbindSessions()
         super.onStop()
     }
 }
 
 @Composable
 private fun OrbitAndroidApp(
+    activity: FragmentActivity,
     viewModel: OrbitViewModel,
-    serviceFlow: StateFlow<SshSessionService?>,
 ) {
+    val context = LocalContext.current
     val state by viewModel.state.collectAsState()
-    val service by serviceFlow.collectAsState()
-    val sessionsFlow = remember(service) { service?.sessions }
-    val sessions: List<LiveSshSession> = sessionsFlow?.collectAsState()?.value ?: emptyList()
+    val sessions by viewModel.sessions.collectAsState()
+    val activeForwards by viewModel.activeForwards.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* User preference respected; foreground session still runs */ }
 
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
     var showNewHostDialog by remember { mutableStateOf(false) }
-
-    var pendingConnectHost by remember { mutableStateOf<Pair<HostProfile, Boolean>?>(null) }
-    var connectBusy by remember { mutableStateOf(false) }
-    var connectError by remember { mutableStateOf<String?>(null) }
-
-    var tofuPrompt by remember { mutableStateOf<PendingTofuPrompt?>(null) }
-    var keyChangedAlert by remember { mutableStateOf<KeyChangedAlert?>(null) }
     var showSnippetsDialog by remember { mutableStateOf(false) }
     var lockError by remember { mutableStateOf<String?>(null) }
 
     val pubkeyCopiedText = stringResource(R.string.pubkey_copied)
     val keyGeneratedText = stringResource(R.string.key_generated)
+    val keyImportedText = stringResource(R.string.key_imported)
+    val passwordSavedText = stringResource(R.string.password_saved)
     val lockErrorText = stringResource(R.string.lock_error)
+    val lockMinCharsText = stringResource(R.string.lock_min_chars)
+    val lockSavedText = stringResource(R.string.lock_saved)
+    val lockClearedText = stringResource(R.string.lock_cleared)
+    val duressSavedText = stringResource(R.string.duress_saved)
+    val duressClearedText = stringResource(R.string.duress_cleared)
+    val biometricUnavailableText = stringResource(R.string.biometric_unavailable)
+    val biometricTitle = stringResource(R.string.biometric_prompt_title)
+    val biometricSub = stringResource(R.string.biometric_prompt_sub)
+    val usePasswordLabel = stringResource(R.string.use_password)
     val noSessionsText = stringResource(R.string.no_sessions)
+    val connectFailedText = stringResource(R.string.connect_failed)
 
     LaunchedEffect(state.bannerMessage) {
         val msg = state.bannerMessage
@@ -183,11 +146,25 @@ private fun OrbitAndroidApp(
         }
     }
 
-    LaunchedEffect(state.terminalTheme, service) {
-        service?.applyThemeToAll(state.terminalTheme)
+    val triggerBiometric: () -> Unit = {
+        BiometricUnlockHelper.promptUnlock(
+            activity = activity,
+            title = biometricTitle,
+            subtitle = biometricSub,
+            negativeButtonText = usePasswordLabel,
+            onAuthenticated = {
+                lockError = null
+                viewModel.unlockWithPrimary()
+            },
+            onError = { err -> lockError = err },
+        )
     }
 
     if (state.workspaceLocked) {
+        val canBio = state.biometricEnabled && remember(context) { BiometricUnlockHelper.canAuthenticate(context) }
+        LaunchedEffect(state.workspaceLocked, canBio) {
+            if (canBio) triggerBiometric()
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -196,15 +173,14 @@ private fun OrbitAndroidApp(
             contentAlignment = Alignment.Center,
         ) {
             LockOverlayDialog(
+                showBiometricButton = canBio,
                 error = lockError,
-                onUnlock = { pwd ->
-                    if (pwd.isBlank()) {
+                onUnlock = { attempt ->
+                    viewModel.unlockWithPassword(attempt) {
                         lockError = lockErrorText
-                    } else {
-                        lockError = null
-                        viewModel.unlockWithPrimary()
                     }
                 },
+                onBiometricClick = triggerBiometric,
             )
         }
         return
@@ -267,15 +243,19 @@ private fun OrbitAndroidApp(
                 MainTab.HOSTS -> HostsScreen(
                     state = state,
                     connectedHostIds = connectedHostIds,
-                    onToggleSpace = viewModel::toggleHostSpace,
                     onAddHost = { showNewHostDialog = true },
                     onQueryChange = viewModel::setHostQuery,
                     onFilterSelect = viewModel::setHostFilter,
                     onGroupSelect = viewModel::setHostGroup,
                     onToggleFavorite = viewModel::toggleFavorite,
                     onConnectHost = { host, openSftp ->
-                        connectError = null
-                        pendingConnectHost = host to openSftp
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        viewModel.beginConnectHost(host, openSftp)
                     },
                     onEditHost = { host -> editingHost = host },
                 )
@@ -284,68 +264,76 @@ private fun OrbitAndroidApp(
                     state = state,
                     sessions = sessions,
                     onSelectSession = { id -> viewModel.setActiveSession(id, state.activeSessionSftpMode) },
-                    onCloseSession = { id ->
-                        service?.closeSession(id)
-                        if (state.activeSessionId == id) {
-                            val next = sessions.firstOrNull { it.id != id }?.id
-                            viewModel.setActiveSession(next, false)
-                        }
-                    },
+                    onCloseSession = viewModel::closeSession,
                     onToggleSftpMode = viewModel::toggleSftpMode,
                     onFontSizeDelta = viewModel::adjustFontSize,
                     onOpenSnippets = { showSnippetsDialog = true },
                     onGoHosts = { viewModel.selectTab(MainTab.HOSTS) },
-                    onLoadSftp = { sessionId, path ->
-                        service?.openOrRefreshSftp(sessionId, path)
-                    },
-                    onReadSftpFile = { sessionId, path ->
-                        service?.readSftpText(sessionId, path)
-                            ?: Result.failure(IllegalStateException("Service unavailable"))
-                    },
-                    onSaveSftpFile = { sessionId, path, content ->
-                        service?.saveSftpTextAtomic(sessionId, path, content)
-                            ?: Result.failure(IllegalStateException("Service unavailable"))
-                    },
-                    onCreateSftpDir = { sessionId, parent, name ->
-                        service?.createSftpDir(sessionId, parent, name)
-                            ?: Result.failure(IllegalStateException("Service unavailable"))
-                    },
-                    onBannerMessage = { msg ->
-                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                    },
+                    onLoadSftp = viewModel::loadSftp,
+                    onReadSftpFile = viewModel::readSftpFile,
+                    onSaveSftpFile = viewModel::saveSftpFile,
+                    onCreateSftpDir = viewModel::createSftpDir,
+                    onBannerMessage = viewModel::postBanner,
                 )
 
-                MainTab.VAULT -> VaultScreen(
-                    state = state,
-                    onSelectSection = viewModel::selectVaultSection,
-                    onGenerateKey = {
-                        viewModel.generateEd25519Key {
-                            scope.launch { snackbarHostState.showSnackbar(keyGeneratedText) }
-                        }
-                    },
-                    onCopyPubKey = {
-                        scope.launch { snackbarHostState.showSnackbar(pubkeyCopiedText) }
-                    },
-                    onRunSnippet = { snippet ->
-                        val activeId = state.activeSessionId ?: sessions.firstOrNull()?.id
-                        if (activeId == null) {
-                            scope.launch { snackbarHostState.showSnackbar(noSessionsText) }
-                        } else {
-                            service?.sendTextToSession(activeId, "${snippet.command}\r")
-                            viewModel.setActiveSession(activeId, false)
-                        }
-                    },
-                    onToggleForward = viewModel::toggleForward,
-                )
+                MainTab.VAULT -> {
+                    val forwardNeedSessionFmt = stringResource(R.string.forward_need_session, "%s")
+                    val forwardStartedFmt = stringResource(R.string.forward_started, 0)
+                    VaultScreen(
+                        state = state,
+                        activeForwards = activeForwards,
+                        onSelectSection = viewModel::selectVaultSection,
+                        onGenerateKey = { viewModel.generateEd25519Key(keyGeneratedText) },
+                        onImportKey = { name, pem, passphrase ->
+                            viewModel.importPrivateKey(name, pem, passphrase, keyImportedText)
+                        },
+                        onDeleteKey = viewModel::deleteKey,
+                        onSavePassword = { label, user, pwd ->
+                            viewModel.savePasswordCredential(label, user, pwd, passwordSavedText)
+                        },
+                        onDeletePassword = viewModel::deletePasswordCredential,
+                        onCopyPubKey = { viewModel.postBanner(pubkeyCopiedText) },
+                        onAddSnippet = viewModel::addSnippet,
+                        onDeleteSnippet = viewModel::deleteSnippet,
+                        onRunSnippet = { snippet ->
+                            viewModel.sendSnippetToActiveSession(snippet, noSessionsText)
+                        },
+                        onAddForward = viewModel::addLocalForwardRule,
+                        onDeleteForward = viewModel::deleteForwardRule,
+                        onToggleForward = { rule ->
+                            viewModel.toggleForward(
+                                rule = rule,
+                                needSessionMessageFmt = { hostName -> forwardNeedSessionFmt.replace("%s", hostName) },
+                                startedMessageFmt = { port -> forwardStartedFmt.replace("0", port.toString()) },
+                            )
+                        },
+                        onBannerMessage = viewModel::postBanner,
+                    )
+                }
 
                 MainTab.SETTINGS -> SettingsScreen(
                     state = state,
-                    onLockNow = viewModel::lockWorkspace,
-                    onBiometricToggle = viewModel::setBiometricEnabled,
-                    onThemeSelect = { theme ->
-                        viewModel.setTerminalTheme(theme)
-                        service?.applyThemeToAll(theme)
+                    onSetPrimaryLockPassword = { pwd ->
+                        viewModel.configurePrimaryLockPassword(pwd, lockMinCharsText, lockSavedText)
                     },
+                    onDisableAppLock = { viewModel.disableAppLock(lockClearedText) },
+                    onSetDuressPassword = { pwd ->
+                        viewModel.configureDuressPassword(pwd, lockMinCharsText, duressSavedText)
+                    },
+                    onRemoveDuressPassword = { viewModel.removeDuressPassword(duressClearedText) },
+                    onLockNow = {
+                        lockError = null
+                        viewModel.lockWorkspace(biometricUnavailableText)
+                    },
+                    onBiometricToggle = { enabled ->
+                        viewModel.setBiometricEnabled(
+                            enabled = enabled,
+                            unavailableMessage = biometricUnavailableText,
+                            deviceCanAuthenticate = BiometricUnlockHelper.canAuthenticate(context),
+                        )
+                    },
+                    onRevokeHostPin = viewModel::revokeHostPin,
+                    onThemeSelect = viewModel::setTerminalTheme,
                     onFontSizeDelta = viewModel::adjustFontSize,
                 )
             }
@@ -356,12 +344,15 @@ private fun OrbitAndroidApp(
         val existing = editingHost
         HostFormDialog(
             existing = existing,
+            allHosts = state.hosts,
             keys = state.keys,
+            passwords = state.passwords,
             onDismiss = {
                 showNewHostDialog = false
                 editingHost = null
             },
-            onSave = { name, hostname, port, username, group, authKeyId, jump ->
+            onSave = { name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId ->
+                val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                 val host = if (existing != null) {
                     existing.copy(
                         name = name.trim().ifEmpty { hostname.trim() },
@@ -369,11 +360,13 @@ private fun OrbitAndroidApp(
                         port = port,
                         username = username.trim(),
                         group = group,
+                        tags = tags,
                         authKeyId = authKeyId,
-                        jumpHostLabel = jump,
+                        authPasswordId = authPasswordId,
+                        jumpHostId = jumpHostId,
                     )
                 } else {
-                    viewModel.createNewHost(name, hostname, port, username, group, authKeyId, jump)
+                    viewModel.createNewHost(name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId)
                 }
                 viewModel.saveHost(host)
                 showNewHostDialog = false
@@ -388,122 +381,49 @@ private fun OrbitAndroidApp(
         )
     }
 
-    val connectTarget = pendingConnectHost
-    if (connectTarget != null) {
-        val (host, openSftp) = connectTarget
-        val savedKey = host.authKeyId?.let { keyId -> state.keys.firstOrNull { it.id == keyId } }
-        val startConnect: (SshCredential) -> Unit = { credential ->
-            val svc = service
-            if (svc == null) {
-                connectError = "Session service is starting…"
-            } else {
-                connectBusy = true
-                connectError = null
-                val mainHandler = Handler(Looper.getMainLooper())
-                val approval = object : HostKeyApproval {
-                    override fun verify(
-                        verifyHost: String,
-                        verifyPort: Int,
-                        algorithm: String,
-                        fingerprintSha256: String,
-                    ): HostKeyDecision {
-                        val trustKey = "[${verifyHost.trim().lowercase()}]:$verifyPort"
-                        return when (viewModel.checkHostKey(trustKey, fingerprintSha256)) {
-                            HostKeyTrustOutcome.MATCHED_PIN -> HostKeyDecision.ACCEPT
-                            HostKeyTrustOutcome.KEY_CHANGED_BLOCKED -> {
-                                val pinned = viewModel.state.value.knownHostPins[trustKey]?.fingerprintSha256.orEmpty()
-                                mainHandler.post {
-                                    keyChangedAlert = KeyChangedAlert(
-                                        host = verifyHost,
-                                        port = verifyPort,
-                                        pinnedFingerprint = pinned,
-                                        actualFingerprint = fingerprintSha256,
-                                    )
-                                }
-                                HostKeyDecision.CHANGED
-                            }
-                            HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION -> {
-                                val deferred = CompletableDeferred<HostKeyDecision>()
-                                mainHandler.post {
-                                    tofuPrompt = PendingTofuPrompt(
-                                        host = verifyHost,
-                                        port = verifyPort,
-                                        trustKey = trustKey,
-                                        algorithm = algorithm,
-                                        fingerprintSha256 = fingerprintSha256,
-                                        decision = deferred,
-                                    )
-                                }
-                                runBlocking { deferred.await() }
-                            }
-                        }
-                    }
-                }
-                scope.launch {
-                    runCatching {
-                        svc.connectAndOpenSession(
-                            host = host,
-                            credential = credential,
-                            approval = approval,
-                            theme = state.terminalTheme,
-                        )
-                    }.onSuccess { live ->
-                        connectBusy = false
-                        pendingConnectHost = null
-                        viewModel.markHostConnected(host.id)
-                        viewModel.setActiveSession(live.id, openSftp)
-                    }.onFailure { err ->
-                        connectBusy = false
-                        connectError = err.message ?: "Connection failed"
-                    }
-                }
-            }
-        }
+    val pendingConnect = state.pendingConnect
+    if (pendingConnect != null) {
+        val host = pendingConnect.host
+        val jump = pendingConnect.jumpHost
+        val savedKey = host.authKeyId?.let { id -> state.keys.firstOrNull { it.id == id } }
+        val savedPwd = host.authPasswordId?.let { id -> state.passwords.firstOrNull { it.id == id } }
+        val jumpHasCred = jump != null && (jump.authKeyId != null || jump.authPasswordId != null)
 
         ConnectAuthDialog(
             host = host,
+            jumpHost = jump,
             savedKey = savedKey,
-            busy = connectBusy,
-            error = connectError,
-            onDismiss = {
-                if (!connectBusy) pendingConnectHost = null
-            },
-            onSubmitPassword = { password ->
-                startConnect(SshCredential.Password(password))
-            },
-            onSubmitKey = { key, passphrase ->
-                startConnect(SshCredential.PrivateKey(key.privateKeyOpenSsh, passphrase))
+            savedPassword = savedPwd,
+            jumpHasSavedCred = jumpHasCred,
+            busy = state.connectBusy,
+            error = state.connectError,
+            onDismiss = viewModel::dismissConnectDialog,
+            onSubmit = { secret, jumpSecret ->
+                viewModel.submitConnect(secret, jumpSecret, connectFailedText)
             },
         )
     }
 
-    val tofu = tofuPrompt
+    val tofu = state.tofuPrompt
     if (tofu != null) {
         TofuFingerprintDialog(
             host = tofu.host,
             port = tofu.port,
             algorithm = tofu.algorithm,
             fingerprintSha256 = tofu.fingerprintSha256,
-            onReject = {
-                tofu.decision.complete(HostKeyDecision.REJECT)
-                tofuPrompt = null
-            },
-            onAccept = {
-                viewModel.pinHostKey(tofu.trustKey, tofu.algorithm, tofu.fingerprintSha256)
-                tofu.decision.complete(HostKeyDecision.ACCEPT)
-                tofuPrompt = null
-            },
+            onReject = viewModel::rejectTofu,
+            onAccept = viewModel::acceptTofu,
         )
     }
 
-    val alert = keyChangedAlert
+    val alert = state.keyChangedAlert
     if (alert != null) {
         HostKeyChangedDialog(
             host = alert.host,
             port = alert.port,
             pinnedFingerprint = alert.pinnedFingerprint,
             actualFingerprint = alert.actualFingerprint,
-            onDismiss = { keyChangedAlert = null },
+            onDismiss = viewModel::dismissKeyChangedAlert,
         )
     }
 
@@ -523,10 +443,7 @@ private fun OrbitAndroidApp(
                     state.snippets.forEach { snippet ->
                         Surface(
                             onClick = {
-                                val targetId = state.activeSessionId ?: sessions.firstOrNull()?.id
-                                if (targetId != null) {
-                                    service?.sendTextToSession(targetId, "${snippet.command}\r")
-                                }
+                                viewModel.sendSnippetToActiveSession(snippet, noSessionsText)
                                 showSnippetsDialog = false
                             },
                             shape = RoundedCornerShape(8.dp),

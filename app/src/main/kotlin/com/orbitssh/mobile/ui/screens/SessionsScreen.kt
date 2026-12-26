@@ -115,6 +115,7 @@ fun SessionsScreen(
         tab = stringResource(R.string.key_tab),
         ctrl = stringResource(R.string.key_ctrl),
         alt = stringResource(R.string.key_alt),
+        copy = stringResource(R.string.key_copy),
         paste = stringResource(R.string.key_paste),
         snippets = stringResource(R.string.key_snippets),
         symbols = stringResource(R.string.key_symbols),
@@ -123,6 +124,7 @@ fun SessionsScreen(
         pasteConfirm = stringResource(R.string.paste_confirm),
         cancel = stringResource(R.string.cancel),
         pasteInvalid = stringResource(R.string.paste_invalid),
+        copiedToast = stringResource(R.string.terminal_copied),
     )
 
     Column(
@@ -194,7 +196,6 @@ fun SessionsScreen(
                 }
             }
 
-            // Terminal <-> SFTP toggle
             Surface(
                 onClick = onToggleSftpMode,
                 shape = RoundedCornerShape(8.dp),
@@ -220,7 +221,7 @@ fun SessionsScreen(
                 labels = barLabels,
                 onFontSizeDelta = onFontSizeDelta,
                 onOpenSnippets = onOpenSnippets,
-                onPasteInvalid = onBannerMessage,
+                onBannerMessage = onBannerMessage,
                 modifier = Modifier.weight(1f),
             )
         } else {
@@ -267,7 +268,6 @@ private fun SftpBrowserPanel(
             .fillMaxSize()
             .background(OrbitMidnight.Canvas),
     ) {
-        // Breadcrumb & action bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -492,8 +492,9 @@ private fun SftpBrowserPanel(
                                 .height(220.dp),
                         )
                     }
-                    if (!editorError.isNullOrBlank()) {
-                        Text(editorError!!, color = OrbitMidnight.Danger, fontSize = 12.sp)
+                    val errText = editorError
+                    if (!errText.isNullOrBlank()) {
+                        Text(errText, color = OrbitMidnight.Danger, fontSize = 12.sp)
                     }
                 }
             },

@@ -16,8 +16,9 @@ pub enum HostKeyDecision {
 }
 
 #[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
 pub trait HostKeyVerifierCallback: Send + Sync {
-    fn verify_host_key(&self, host: String, port: u16, info: HostKeyInfo) -> HostKeyDecision;
+    async fn verify_host_key(&self, host: String, port: u16, info: HostKeyInfo) -> HostKeyDecision;
 }
 
 /// Formats an OpenSSH canonical SHA-256 fingerprint from encoded public key bytes.

@@ -3,9 +3,12 @@ package com.orbitssh.core.terminal
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.InputType
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -17,13 +20,13 @@ import android.view.inputmethod.InputMethodManager
 import com.orbitssh.core.model.TerminalThemeId
 import com.termux.terminal.KeyHandler
 import com.termux.view.TerminalRenderer
-import kotlin.math.abs
 
 class OrbitTerminalView(context: Context) : View(context) {
 
     var onFontSizeDelta: ((Int) -> Unit)? = null
     var onCtrlConsumed: (() -> Unit)? = null
     var onAltConsumed: (() -> Unit)? = null
+    var onWordLongPressed: ((String) -> Unit)? = null
 
     private var controller: OrbitTerminalController? = null
     private var themeId: TerminalThemeId = TerminalThemeId.MIDNIGHT
@@ -31,12 +34,27 @@ class OrbitTerminalView(context: Context) : View(context) {
     private var renderer: TerminalRenderer = buildRenderer(fontSizeSp)
 
     private var topRow: Int = 0
-    private var lastTouchY: Float = 0f
-    private var touchDownX: Float = 0f
-    private var touchDownY: Float = 0f
     private var scrollRemainderPx: Float = 0f
     private var cursorVisible: Boolean = true
     private var isScaling: Boolean = false
+
+    // Active IME pre-edit composition (e.g., Chinese Pinyin / Japanese Romaji)
+    private var composingText: String = ""
+    private val composingBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xEE181C25.toInt()
+        style = Paint.Style.FILL
+    }
+    private val composingStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF38BDFF.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+    }
+    private val composingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFEDF2F7.toInt()
+        typeface = Typeface.MONOSPACE
+        isUnderlineText = true
+    }
+    private val composingRect = RectF()
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -67,6 +85,52 @@ class OrbitTerminalView(context: Context) : View(context) {
         },
     )
 
+    private val gestureDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                scrollRemainderPx = 0f
+                return true
+            }
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                requestSoftKeyboard()
+                return true
+            }
+
+            override fun onScroll(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                distanceX: Float,
+                distanceY: Float,
+            ): Boolean {
+                if (isScaling) return true
+                val lineHeight = renderer.fontLineSpacing.coerceAtLeast(1).toFloat()
+                scrollRemainderPx += distanceY
+                val rowDelta = (scrollRemainderPx / lineHeight).toInt()
+                if (rowDelta != 0) {
+                    scrollRemainderPx -= rowDelta * lineHeight
+                    topRow += rowDelta
+                    clampTopRow()
+                    invalidate()
+                }
+                return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                val ctrl = controller ?: return
+                val cellW = renderer.fontWidth.coerceAtLeast(1f)
+                val cellH = renderer.fontLineSpacing.coerceAtLeast(1)
+                val col = (e.x / cellW).toInt().coerceIn(0, ctrl.cols - 1)
+                val row = ((e.y / cellH).toInt() + topRow).coerceAtMost(ctrl.rows - 1)
+                val word = ctrl.getWordAt(col, row).trim()
+                if (word.isNotEmpty()) {
+                    onWordLongPressed?.invoke(word)
+                }
+            }
+        },
+    )
+
     private val blinkRunnable = object : Runnable {
         override fun run() {
             val ctrl = controller
@@ -84,6 +148,7 @@ class OrbitTerminalView(context: Context) : View(context) {
         isFocusableInTouchMode = true
         isClickable = true
         setBackgroundColor(TerminalThemePalettes.forTheme(themeId).background)
+        updateComposingPaintSize(fontSizeSp)
     }
 
     fun bindController(newController: OrbitTerminalController) {
@@ -91,6 +156,7 @@ class OrbitTerminalView(context: Context) : View(context) {
         controller?.attachInvalidator(null)
         controller = newController
         topRow = 0
+        composingText = ""
         newController.attachInvalidator {
             post {
                 clampTopRow()
@@ -113,6 +179,7 @@ class OrbitTerminalView(context: Context) : View(context) {
         if (fontSizeSp != clamped) {
             fontSizeSp = clamped
             renderer = buildRenderer(clamped)
+            updateComposingPaintSize(clamped)
             needsResize = true
         }
         if (needsResize) {
@@ -155,71 +222,86 @@ class OrbitTerminalView(context: Context) : View(context) {
         val palette = TerminalThemePalettes.forTheme(themeId)
         canvas.drawColor(palette.background)
         val ctrl = controller ?: return
+        var cursorCol = 0
+        var cursorRow = 0
         ctrl.withEmulator { emu ->
             val maxScroll = -emu.screen.activeTranscriptRows
             if (topRow < maxScroll) topRow = maxScroll
             if (topRow > 0) topRow = 0
             renderer.render(emu, canvas, topRow, -1, -1, -1, -1)
+            cursorCol = emu.cursorCol
+            cursorRow = emu.cursorRow
+        }
+
+        // Draw CJK IME pre-edit overlay at the active cursor position when composing
+        val preEdit = composingText
+        if (preEdit.isNotEmpty() && topRow == 0) {
+            val cellW = renderer.fontWidth.coerceAtLeast(1f)
+            val cellH = renderer.fontLineSpacing.coerceAtLeast(1).toFloat()
+            val textWidth = composingTextPaint.measureText(preEdit)
+            val padX = 8f
+            val x = (cursorCol * cellW).coerceIn(0f, (width - textWidth - padX * 2).coerceAtLeast(0f))
+            val y = (cursorRow * cellH).coerceIn(0f, (height - cellH).coerceAtLeast(0f))
+            composingRect.set(x, y, x + textWidth + padX * 2, y + cellH + 4f)
+            canvas.drawRoundRect(composingRect, 6f, 6f, composingBgPaint)
+            canvas.drawRoundRect(composingRect, 6f, 6f, composingStrokePaint)
+            val baseline = y + cellH - composingTextPaint.descent()
+            canvas.drawText(preEdit, x + padX, baseline, composingTextPaint)
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
-        if (isScaling) return true
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                lastTouchY = event.y
-                touchDownX = event.x
-                touchDownY = event.y
-                scrollRemainderPx = 0f
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dy = event.y - lastTouchY
-                lastTouchY = event.y
-                val lineHeight = renderer.fontLineSpacing.coerceAtLeast(1).toFloat()
-                scrollRemainderPx += dy
-                val rowDelta = (scrollRemainderPx / lineHeight).toInt()
-                if (rowDelta != 0) {
-                    scrollRemainderPx -= rowDelta * lineHeight
-                    topRow -= rowDelta
-                    clampTopRow()
-                    invalidate()
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP -> {
-                val moved = abs(event.x - touchDownX) + abs(event.y - touchDownY)
-                if (moved < 18f) {
-                    requestSoftKeyboard()
-                }
-                return true
-            }
+        if (!isScaling) {
+            gestureDetector.onTouchEvent(event)
         }
-        return super.onTouchEvent(event)
+        return true
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        // Allow CJK IME composition (Pinyin/Romaji/Hangul) while disabling English spellcheck mangling
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
 
         return object : BaseInputConnection(this, false) {
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                composingText = text?.toString().orEmpty()
+                invalidate()
+                return true
+            }
+
+            override fun finishComposingText(): Boolean {
+                val pending = composingText
+                if (pending.isNotEmpty()) {
+                    composingText = ""
+                    sendTextWithStickyModifiers(pending)
+                    topRow = 0
+                    invalidate()
+                }
+                return true
+            }
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                composingText = ""
                 val str = text?.toString().orEmpty()
                 if (str.isNotEmpty()) {
                     sendTextWithStickyModifiers(str)
                     topRow = 0
                 }
+                invalidate()
                 return true
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (composingText.isNotEmpty()) {
+                    val keep = (composingText.length - beforeLength.coerceAtLeast(0)).coerceAtLeast(0)
+                    composingText = composingText.substring(0, keep)
+                    invalidate()
+                    return true
+                }
                 if (beforeLength > 0) {
                     repeat(beforeLength) {
                         controller?.sendRawText("\u007F")
@@ -245,6 +327,19 @@ class OrbitTerminalView(context: Context) : View(context) {
 
     private fun handleKeyDown(event: KeyEvent): Boolean {
         val ctrl = controller ?: return false
+        if (composingText.isNotEmpty() && event.keyCode == KeyEvent.KEYCODE_DEL) {
+            composingText = composingText.dropLast(1)
+            invalidate()
+            return true
+        }
+        if (composingText.isNotEmpty() && event.keyCode == KeyEvent.KEYCODE_ENTER) {
+            val pending = composingText
+            composingText = ""
+            sendTextWithStickyModifiers(pending)
+            invalidate()
+            return true
+        }
+
         val keyCode = event.keyCode
         val useCtrl = ctrl.isCtrlArmed() || event.isCtrlPressed
         val useAlt = ctrl.isAltArmed() || event.isAltPressed
@@ -346,6 +441,14 @@ class OrbitTerminalView(context: Context) : View(context) {
             resources.displayMetrics,
         ).toInt().coerceAtLeast(10)
         return TerminalRenderer(px, Typeface.MONOSPACE)
+    }
+
+    private fun updateComposingPaintSize(sizeSp: Int) {
+        composingTextPaint.textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            sizeSp.toFloat(),
+            resources.displayMetrics,
+        )
     }
 
     companion object {

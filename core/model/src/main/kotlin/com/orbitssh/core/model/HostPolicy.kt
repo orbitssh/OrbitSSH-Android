@@ -1,6 +1,11 @@
 package com.orbitssh.core.model
 
 object HostPolicy {
+    fun canonicalTrustKey(hostname: String, port: Int): String {
+        val normalized = hostname.trim().removePrefix("[").removeSuffix("]").lowercase()
+        return "[$normalized]:$port"
+    }
+
     fun isValidEndpoint(hostname: String, port: Int, username: String): Boolean {
         val cleanHost = hostname.trim()
         val cleanUser = username.trim()
@@ -10,16 +15,24 @@ object HostPolicy {
         return true
     }
 
+    fun isValidLocalForward(bindHost: String, localPort: Int, remoteHost: String, remotePort: Int): Boolean {
+        val cleanBind = bindHost.trim()
+        val cleanRemote = remoteHost.trim()
+        if (cleanBind.isEmpty() || cleanRemote.isEmpty()) return false
+        if (localPort !in 1024..65535 || remotePort !in 1..65535) return false
+        if (cleanBind.any { it.isWhitespace() || it.isISOControl() }) return false
+        if (cleanRemote.any { it.isWhitespace() || it.isISOControl() }) return false
+        return true
+    }
+
     fun filterHosts(
         hosts: List<HostProfile>,
-        space: WorkspaceSpace,
         filter: HostFilter,
         group: HostGroup,
         query: String,
     ): List<HostProfile> {
         val q = query.trim().lowercase()
         val filtered = hosts.filter { host ->
-            if (host.space != space) return@filter false
             if (filter == HostFilter.FAVORITES && !host.favorite) return@filter false
             if (filter == HostFilter.RECENT && (host.lastConnectedAt ?: 0L) <= 0L) return@filter false
             if (group != HostGroup.ALL && host.group != group) return@filter false

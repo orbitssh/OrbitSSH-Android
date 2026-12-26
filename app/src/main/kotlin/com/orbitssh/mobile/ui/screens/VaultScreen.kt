@@ -1,7 +1,10 @@
 package com.orbitssh.mobile.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,27 +17,42 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.orbitssh.core.model.HostPolicy
+import com.orbitssh.core.model.PortForwardRule
 import com.orbitssh.core.model.SnippetItem
 import com.orbitssh.core.model.VaultSection
 import com.orbitssh.mobile.R
@@ -44,14 +62,33 @@ import com.orbitssh.mobile.ui.theme.OrbitMidnight
 @Composable
 fun VaultScreen(
     state: OrbitUiState,
+    activeForwards: Map<String, Int>,
     onSelectSection: (VaultSection) -> Unit,
     onGenerateKey: () -> Unit,
+    onImportKey: (name: String, pem: String, passphrase: String) -> Unit,
+    onDeleteKey: (String) -> Unit,
+    onSavePassword: (label: String, username: String, password: String) -> Unit,
+    onDeletePassword: (String) -> Unit,
     onCopyPubKey: () -> Unit,
+    onAddSnippet: (title: String, category: String, command: String) -> Unit,
+    onDeleteSnippet: (String) -> Unit,
     onRunSnippet: (SnippetItem) -> Unit,
-    onToggleForward: (String) -> Unit,
+    onAddForward: (name: String, hostId: String, bindHost: String, localPort: Int, remoteHost: String, remotePort: Int) -> Unit,
+    onDeleteForward: (String) -> Unit,
+    onToggleForward: (PortForwardRule) -> Unit,
+    onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    val hostNames = remember(state.hosts) { state.hosts.associate { it.id to it.name } }
+
+    var showImportKeyDialog by remember { mutableStateOf(false) }
+    var showAddPasswordDialog by remember { mutableStateOf(false) }
+    var showAddSnippetDialog by remember { mutableStateOf(false) }
+    var showAddForwardDialog by remember { mutableStateOf(false) }
+
+    val needHostForForwardMsg = stringResource(R.string.forward_need_host)
 
     Column(
         modifier = modifier
@@ -81,7 +118,7 @@ fun VaultScreen(
                     border = BorderStroke(1.dp, OrbitMidnight.Border),
                 ) {
                     Text(
-                        text = "Rust Ed25519",
+                        text = "AES-256-GCM",
                         color = OrbitMidnight.Muted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
@@ -148,33 +185,62 @@ fun VaultScreen(
             when (state.vaultSection) {
                 VaultSection.KEYCHAIN -> {
                     item {
-                        Surface(
-                            onClick = onGenerateKey,
-                            enabled = !state.generatingKey,
-                            shape = RoundedCornerShape(10.dp),
-                            color = OrbitMidnight.Primary,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Surface(
+                                onClick = onGenerateKey,
+                                enabled = !state.generatingKey,
+                                shape = RoundedCornerShape(10.dp),
+                                color = OrbitMidnight.Primary,
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                if (state.generatingKey) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
+                                Row(
+                                    modifier = Modifier.padding(vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                ) {
+                                    if (state.generatingKey) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            color = OrbitMidnight.OnPrimary,
+                                            strokeWidth = 2.dp,
+                                        )
+                                    } else {
+                                        Icon(Icons.Default.Add, contentDescription = null, tint = OrbitMidnight.OnPrimary, modifier = Modifier.size(18.dp))
+                                    }
+                                    Text(
+                                        text = stringResource(R.string.generate_ed25519),
                                         color = OrbitMidnight.OnPrimary,
-                                        strokeWidth = 2.dp,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
-                                } else {
-                                    Icon(Icons.Default.Add, contentDescription = null, tint = OrbitMidnight.OnPrimary, modifier = Modifier.size(18.dp))
                                 }
-                                Text(
-                                    text = stringResource(R.string.generate_ed25519),
-                                    color = OrbitMidnight.OnPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Surface(
+                                    onClick = { showImportKeyDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = OrbitMidnight.Panel,
+                                    border = BorderStroke(1.dp, OrbitMidnight.Border),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 10.dp)) {
+                                        Text(stringResource(R.string.import_key), color = OrbitMidnight.Foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                                Surface(
+                                    onClick = { showAddPasswordDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = OrbitMidnight.Panel,
+                                    border = BorderStroke(1.dp, OrbitMidnight.Border),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 10.dp)) {
+                                        Text(stringResource(R.string.add_password), color = OrbitMidnight.Foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
                             }
                         }
                     }
@@ -214,10 +280,17 @@ fun VaultScreen(
                                     }
                                 }
                                 HorizontalDivider(color = OrbitMidnight.Border)
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TextButton(onClick = { onDeleteKey(key.id) }) {
+                                        Text(stringResource(R.string.delete_host), color = OrbitMidnight.Danger, fontSize = 12.sp)
+                                    }
                                     Surface(
                                         onClick = {
-                                            clipboard.setText(AnnotatedString(key.publicKeyOpenSsh))
+                                            clipboard?.setPrimaryClip(ClipData.newPlainText("ssh-pubkey", key.publicKeyOpenSsh))
                                             onCopyPubKey()
                                         },
                                         shape = RoundedCornerShape(8.dp),
@@ -253,15 +326,19 @@ fun VaultScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Column {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(pwd.name, color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                         Text("${pwd.username} · ••••••••", color = OrbitMidnight.Muted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                                     }
-                                    Text(pwd.updatedDate, color = OrbitMidnight.Muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                    TextButton(onClick = { onDeletePassword(pwd.id) }) {
+                                        Text(stringResource(R.string.delete_host), color = OrbitMidnight.Danger, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -269,6 +346,24 @@ fun VaultScreen(
                 }
 
                 VaultSection.SNIPPETS -> {
+                    item {
+                        Surface(
+                            onClick = { showAddSnippetDialog = true },
+                            shape = RoundedCornerShape(10.dp),
+                            color = OrbitMidnight.Primary,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, tint = OrbitMidnight.OnPrimary, modifier = Modifier.size(18.dp))
+                                Text(stringResource(R.string.add_snippet), color = OrbitMidnight.OnPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
                     items(state.snippets, key = { it.id }) { snippet ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -301,7 +396,14 @@ fun VaultScreen(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                     )
                                 }
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TextButton(onClick = { onDeleteSnippet(snippet.id) }) {
+                                        Text(stringResource(R.string.delete_host), color = OrbitMidnight.Danger, fontSize = 12.sp)
+                                    }
                                     Surface(
                                         onClick = { onRunSnippet(snippet) },
                                         shape = RoundedCornerShape(8.dp),
@@ -322,57 +424,91 @@ fun VaultScreen(
                 }
 
                 VaultSection.FORWARDING -> {
-                    items(state.forwards, key = { it.id }) { rule ->
+                    item {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = OrbitMidnight.Panel,
-                            border = BorderStroke(1.dp, if (rule.enabled) OrbitMidnight.Success.copy(alpha = 0.45f) else OrbitMidnight.Border),
+                            onClick = {
+                                if (state.hosts.isEmpty()) {
+                                    onBannerMessage(needHostForForwardMsg)
+                                } else {
+                                    showAddForwardDialog = true
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = OrbitMidnight.Primary,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Row(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier.padding(vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = if (rule.enabled) OrbitMidnight.Success.copy(alpha = 0.16f) else OrbitMidnight.Control,
-                                        ) {
+                                Icon(Icons.Default.Add, contentDescription = null, tint = OrbitMidnight.OnPrimary, modifier = Modifier.size(18.dp))
+                                Text(stringResource(R.string.add_forward), color = OrbitMidnight.OnPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    items(state.forwards, key = { it.id }) { rule ->
+                        val boundPort = activeForwards[rule.id]
+                        val enabled = boundPort != null
+                        val hostLabel = hostNames[rule.hostId] ?: rule.hostId
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = OrbitMidnight.Panel,
+                            border = BorderStroke(1.dp, if (enabled) OrbitMidnight.Success.copy(alpha = 0.45f) else OrbitMidnight.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (enabled) OrbitMidnight.Success.copy(alpha = 0.16f) else OrbitMidnight.Control,
+                                            ) {
+                                                Text(
+                                                    text = "L",
+                                                    color = if (enabled) OrbitMidnight.Success else OrbitMidnight.Muted,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
                                             Text(
-                                                text = rule.type.code,
-                                                color = if (rule.enabled) OrbitMidnight.Success else OrbitMidnight.Muted,
+                                                text = rule.summary,
+                                                color = OrbitMidnight.Foreground,
                                                 fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
                                                 fontFamily = FontFamily.Monospace,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         Text(
-                                            text = rule.summary,
-                                            color = OrbitMidnight.Foreground,
+                                            text = "$hostLabel · ${stringResource(if (enabled) R.string.status_active else R.string.status_stopped)}",
+                                            color = OrbitMidnight.Muted,
                                             fontSize = 12.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Text(
-                                        text = "${rule.hostLabel} · ${stringResource(if (rule.enabled) R.string.status_active else R.string.status_stopped)}",
-                                        color = OrbitMidnight.Muted,
-                                        fontSize = 12.sp,
+                                    Switch(
+                                        checked = enabled,
+                                        onCheckedChange = { onToggleForward(rule) },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = OrbitMidnight.Foreground,
+                                            checkedTrackColor = OrbitMidnight.Success,
+                                            uncheckedTrackColor = OrbitMidnight.Control,
+                                        ),
                                     )
                                 }
-                                Switch(
-                                    checked = rule.enabled,
-                                    onCheckedChange = { onToggleForward(rule.id) },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = OrbitMidnight.Foreground,
-                                        checkedTrackColor = OrbitMidnight.Success,
-                                        uncheckedTrackColor = OrbitMidnight.Control,
-                                    ),
-                                )
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                    TextButton(onClick = { onDeleteForward(rule.id) }) {
+                                        Text(stringResource(R.string.delete_host), color = OrbitMidnight.Danger, fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -382,4 +518,296 @@ fun VaultScreen(
             item { Spacer(Modifier.height(12.dp)) }
         }
     }
+
+    if (showImportKeyDialog) {
+        var name by remember { mutableStateOf("") }
+        var pem by remember { mutableStateOf("") }
+        var passphrase by remember { mutableStateOf("") }
+        val colors = vaultFieldColors()
+        AlertDialog(
+            onDismissRequest = { showImportKeyDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.import_key), color = OrbitMidnight.Foreground, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(stringResource(R.string.label_name), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = pem,
+                        onValueChange = { pem = it },
+                        label = { Text(stringResource(R.string.import_key_pem), fontSize = 12.sp) },
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth().height(130.dp),
+                    )
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        label = { Text(stringResource(R.string.label_passphrase), fontSize = 12.sp) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pem.isNotBlank(),
+                    onClick = {
+                        onImportKey(name, pem, passphrase)
+                        pem = ""
+                        passphrase = ""
+                        showImportKeyDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportKeyDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    if (showAddPasswordDialog) {
+        var name by remember { mutableStateOf("") }
+        var username by remember { mutableStateOf("root") }
+        var pwd by remember { mutableStateOf("") }
+        val colors = vaultFieldColors()
+        AlertDialog(
+            onDismissRequest = { showAddPasswordDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.add_password), color = OrbitMidnight.Foreground, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(stringResource(R.string.label_name), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text(stringResource(R.string.label_user), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = pwd,
+                        onValueChange = { pwd = it },
+                        label = { Text(stringResource(R.string.label_password), fontSize = 12.sp) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = username.isNotBlank() && pwd.isNotEmpty(),
+                    onClick = {
+                        onSavePassword(name, username, pwd)
+                        pwd = ""
+                        showAddPasswordDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddPasswordDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    if (showAddSnippetDialog) {
+        var title by remember { mutableStateOf("") }
+        var category by remember { mutableStateOf("System") }
+        var command by remember { mutableStateOf("") }
+        val colors = vaultFieldColors()
+        AlertDialog(
+            onDismissRequest = { showAddSnippetDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.add_snippet), color = OrbitMidnight.Foreground, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text(stringResource(R.string.label_name), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = category,
+                        onValueChange = { category = it },
+                        label = { Text(stringResource(R.string.label_category), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = command,
+                        onValueChange = { command = it },
+                        label = { Text(stringResource(R.string.label_command), fontSize = 12.sp) },
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = command.isNotBlank(),
+                    onClick = {
+                        onAddSnippet(title, category, command)
+                        showAddSnippetDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddSnippetDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    if (showAddForwardDialog && state.hosts.isNotEmpty()) {
+        var name by remember { mutableStateOf("") }
+        var selectedHostId by remember { mutableStateOf(state.hosts.first().id) }
+        var bindHost by remember { mutableStateOf("127.0.0.1") }
+        var localPortText by remember { mutableStateOf("15432") }
+        var remoteHost by remember { mutableStateOf("127.0.0.1") }
+        var remotePortText by remember { mutableStateOf("5432") }
+        val lPort = localPortText.toIntOrNull() ?: 0
+        val rPort = remotePortText.toIntOrNull() ?: 0
+        val valid = HostPolicy.isValidLocalForward(bindHost, lPort, remoteHost, rPort)
+        val colors = vaultFieldColors()
+
+        AlertDialog(
+            onDismissRequest = { showAddForwardDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.add_forward), color = OrbitMidnight.Foreground, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.label_via_host), color = OrbitMidnight.Muted, fontSize = 11.sp)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        state.hosts.forEach { h ->
+                            val sel = h.id == selectedHostId
+                            Surface(
+                                onClick = { selectedHostId = h.id },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (sel) OrbitMidnight.Primary.copy(alpha = 0.18f) else OrbitMidnight.Control,
+                                border = BorderStroke(1.dp, if (sel) OrbitMidnight.Primary else OrbitMidnight.Border),
+                            ) {
+                                Text(
+                                    text = h.name,
+                                    color = if (sel) OrbitMidnight.Primary else OrbitMidnight.Muted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(stringResource(R.string.label_name), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = bindHost,
+                            onValueChange = { bindHost = it },
+                            label = { Text(stringResource(R.string.label_bind_host), fontSize = 11.sp) },
+                            singleLine = true,
+                            colors = colors,
+                            modifier = Modifier.weight(1.4f),
+                        )
+                        OutlinedTextField(
+                            value = localPortText,
+                            onValueChange = { localPortText = it.filter(Char::isDigit).take(5) },
+                            label = { Text(stringResource(R.string.label_local_port), fontSize = 11.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = colors,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = remoteHost,
+                            onValueChange = { remoteHost = it },
+                            label = { Text(stringResource(R.string.label_remote_host), fontSize = 11.sp) },
+                            singleLine = true,
+                            colors = colors,
+                            modifier = Modifier.weight(1.4f),
+                        )
+                        OutlinedTextField(
+                            value = remotePortText,
+                            onValueChange = { remotePortText = it.filter(Char::isDigit).take(5) },
+                            label = { Text(stringResource(R.string.label_remote_port), fontSize = 11.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = colors,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = valid,
+                    onClick = {
+                        onAddForward(name, selectedHostId, bindHost, lPort, remoteHost, rPort)
+                        showAddForwardDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddForwardDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
 }
+
+@Composable
+private fun vaultFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = OrbitMidnight.Primary,
+    unfocusedBorderColor = OrbitMidnight.Border,
+    focusedContainerColor = OrbitMidnight.Canvas,
+    unfocusedContainerColor = OrbitMidnight.Canvas,
+    focusedTextColor = OrbitMidnight.Foreground,
+    unfocusedTextColor = OrbitMidnight.Foreground,
+)

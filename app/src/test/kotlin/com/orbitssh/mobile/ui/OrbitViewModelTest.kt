@@ -4,61 +4,148 @@ import com.orbitssh.core.bridge.OrbitCoreBridge
 import com.orbitssh.core.model.HostFilter
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostKeyTrustOutcome
-import com.orbitssh.core.model.WorkspaceSpace
+import com.orbitssh.core.model.HostProfile
+import com.orbitssh.core.storage.InMemoryVaultStorage
+import com.orbitssh.service.session.NoOpSessionRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class OrbitViewModelTest {
-    @Test
-    fun filtersHostsAcrossSpaceFavoritesAndQuery() {
-        val vm = OrbitViewModel(OrbitCoreBridge())
-        assertEquals(4, vm.state.value.visibleHosts.size)
+    private val testDispatcher = StandardTestDispatcher()
 
-        vm.setHostFilter(HostFilter.FAVORITES)
+    private class FakeCoreBridge : OrbitCoreBridge() {
+        override suspend fun loadCoreVersion(): String = "0.1.0-test"
+    }
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun startsWithZeroFakeHostsOrPinsAndPersistsCrud() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        val repo = NoOpSessionRepository()
+        val vm = OrbitViewModel(store, repo, FakeCoreBridge(), ioDispatcher = testDispatcher)
+        advanceUntilIdle()
+
+        assertTrue(vm.state.value.hosts.isEmpty())
+        assertTrue(vm.state.value.knownHostPins.isEmpty())
+        assertEquals("0.1.0-test", vm.state.value.coreVersion)
+
+        vm.saveHost(HostProfile("h1", "prod-api", "10.20.1.14", 22, "ops", HostGroup.PRODUCTION, listOf("eu"), favorite = true))
+        vm.saveHost(HostProfile("h2", "db-replica", "10.20.4.55", 22, "postgres", HostGroup.DATABASE, listOf("pg"), favorite = false))
+        advanceUntilIdle()
+
         assertEquals(2, vm.state.value.visibleHosts.size)
+        vm.setHostFilter(HostFilter.FAVORITES)
+        assertEquals(listOf("prod-api"), vm.state.value.visibleHosts.map { it.name })
 
         vm.setHostFilter(HostFilter.ALL)
         vm.setHostGroup(HostGroup.DATABASE)
         vm.setHostQuery("replica")
-        assertEquals(listOf("db-replica-02"), vm.state.value.visibleHosts.map { it.name })
-
-        vm.toggleHostSpace()
-        assertEquals(WorkspaceSpace.TEAM, vm.state.value.hostSpace)
-        vm.setHostQuery("")
-        assertEquals(listOf("core-ingress-01"), vm.state.value.visibleHosts.map { it.name })
+        assertEquals(listOf("db-replica"), vm.state.value.visibleHosts.map { it.name })
     }
 
     @Test
-    fun enforcesTofuAndKeyChangeBlocking() {
-        val vm = OrbitViewModel(OrbitCoreBridge())
+    fun enforcesTofuPinningKeyChangeBlockingAndRevocation() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        val vm = OrbitViewModel(store, NoOpSessionRepository(), FakeCoreBridge(), ioDispatcher = testDispatcher)
+        advanceUntilIdle()
+
+        assertEquals(
+            HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION,
+            vm.checkHostKey("[10.20.1.14]:22", "SHA256:first-seen"),
+        )
+        vm.pinHostKey("[10.20.1.14]:22", "ssh-ed25519", "SHA256:first-seen")
+        advanceUntilIdle()
+
         assertEquals(
             HostKeyTrustOutcome.MATCHED_PIN,
-            vm.checkHostKey("[10.20.1.14]:22", "SHA256:9xK2vQp7mR8nL4tY6wZ1bC3dF5gH0jN2eA7uP9qS000"),
+            vm.checkHostKey("[10.20.1.14]:22", "SHA256:first-seen"),
         )
         assertEquals(
             HostKeyTrustOutcome.KEY_CHANGED_BLOCKED,
             vm.checkHostKey("[10.20.1.14]:22", "SHA256:tampered"),
         )
+
+        vm.revokeHostPin("[10.20.1.14]:22")
+        advanceUntilIdle()
         assertEquals(
             HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION,
-            vm.checkHostKey("[198.51.100.42]:22", "SHA256:first-seen"),
-        )
-        vm.pinHostKey("[198.51.100.42]:22", "ssh-ed25519", "SHA256:first-seen")
-        assertEquals(
-            HostKeyTrustOutcome.MATCHED_PIN,
-            vm.checkHostKey("[198.51.100.42]:22", "SHA256:first-seen"),
+            vm.checkHostKey("[10.20.1.14]:22", "SHA256:first-seen"),
         )
     }
 
     @Test
-    fun alternateWorkspaceHidesPrimaryHostsAndResetsSessions() {
-        val vm = OrbitViewModel(OrbitCoreBridge())
+    fun enforcesRealPbkdf2LockAutoLockAndDuressDisconnect() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        val repo = NoOpSessionRepository()
+        var nowMs = 1_000L
+        val vm = OrbitViewModel(
+            storage = store,
+            sessionRepo = repo,
+            coreBridge = FakeCoreBridge(),
+            clockElapsedMs = { nowMs },
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        vm.saveHost(HostProfile("h1", "prod-api", "10.20.1.14", 22, "ops"))
+        vm.configurePrimaryLockPassword("Orbit#Primary", "min", "saved")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.hasPrimaryLockPassword)
+
+        vm.configureDuressPassword("Orbit!Duress", "min", "duress-saved")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.hasDuressPassword)
+
+        // Simulate app going to background past 60s auto-lock timeout
+        vm.onAppBackgrounded()
+        nowMs += 65_000L
+        vm.onAppForegrounded()
+        assertTrue("Workspace must auto-lock after timeout", vm.state.value.workspaceLocked)
+
+        // Wrong password must NOT unlock
+        var invalidCalled = false
+        vm.unlockWithPassword("random-non-empty") { invalidCalled = true }
+        advanceUntilIdle()
+        assertTrue(invalidCalled)
+        assertTrue(vm.state.value.workspaceLocked)
+
+        // Duress password must disconnect live sessions and open empty isolated workspace
         vm.setActiveSession("s1")
-        vm.unlockWithAlternate()
+        vm.unlockWithPassword("Orbit!Duress") { }
+        advanceUntilIdle()
+        assertFalse(vm.state.value.workspaceLocked)
         assertTrue(vm.state.value.alternateWorkspaceActive)
+        assertEquals(1, repo.disconnectAllCount)
         assertTrue(vm.state.value.visibleHosts.isEmpty())
-        assertEquals(null, vm.state.value.activeSessionId)
-        assertEquals(MainTab.HOSTS, vm.state.value.currentTab)
+
+        // Re-lock and unlock with primary password restores primary hosts
+        vm.lockWorkspace()
+        assertTrue(vm.state.value.workspaceLocked)
+        vm.unlockWithPassword("Orbit#Primary") { }
+        advanceUntilIdle()
+        assertFalse(vm.state.value.workspaceLocked)
+        assertFalse(vm.state.value.alternateWorkspaceActive)
+        assertEquals(1, vm.state.value.visibleHosts.size)
     }
 }

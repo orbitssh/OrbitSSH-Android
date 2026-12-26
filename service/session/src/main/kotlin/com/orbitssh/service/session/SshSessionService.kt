@@ -17,6 +17,7 @@ import com.orbitssh.core.bridge.HostKeyApproval
 import com.orbitssh.core.bridge.OrbitCoreBridge
 import com.orbitssh.core.bridge.SshCredential
 import com.orbitssh.core.model.HostProfile
+import com.orbitssh.core.model.PortForwardRule
 import com.orbitssh.core.model.RemoteFileEntry
 import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.core.terminal.OrbitTerminalController
@@ -29,11 +30,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.orbitssh_core.OrbitPortForward
 import uniffi.orbitssh_core.OrbitSftpSession
 import uniffi.orbitssh_core.OrbitSshSession
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 enum class SessionStatus {
     CONNECTED,
@@ -45,7 +49,9 @@ data class LiveSshSession(
     val id: String,
     val host: HostProfile,
     val sshSession: OrbitSshSession,
+    val jumpSshSession: OrbitSshSession? = null,
     val terminal: OrbitTerminalController,
+    internal val writer: SequentialSessionWriter,
     val status: SessionStatus = SessionStatus.CONNECTED,
     val closedReason: String? = null,
     val sftpSession: OrbitSftpSession? = null,
@@ -53,6 +59,14 @@ data class LiveSshSession(
     val sftpEntries: List<RemoteFileEntry> = emptyList(),
     val sftpLoading: Boolean = false,
     val sftpError: String? = null,
+)
+
+private data class RunningForward(
+    val ruleId: String,
+    val hostId: String,
+    val sessionId: String,
+    val handle: OrbitPortForward,
+    val boundPort: Int,
 )
 
 class SshSessionService : Service() {
@@ -64,9 +78,13 @@ class SshSessionService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val coreBridge = OrbitCoreBridge()
+    private val runningForwards = ConcurrentHashMap<String, RunningForward>()
 
     private val _sessions = MutableStateFlow<List<LiveSshSession>>(emptyList())
     val sessions: StateFlow<List<LiveSshSession>> = _sessions.asStateFlow()
+
+    private val _activeForwards = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val activeForwards: StateFlow<Map<String, Int>> = _activeForwards.asStateFlow()
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -80,12 +98,21 @@ class SshSessionService : Service() {
             disconnectAll()
             return START_NOT_STICKY
         }
-        updateForegroundNotification()
-        return START_STICKY
+        if (_sessions.value.isNotEmpty()) {
+            enterOrUpdateForeground(_sessions.value.size)
+        }
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        disconnectAllInternal()
+        val snapshot = drainAllSessionsAndForwards()
+        if (snapshot.isNotEmpty()) {
+            runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(1_500L) {
+                    snapshot.forEach { closeNativeHandles(it) }
+                }
+            }
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -95,80 +122,109 @@ class SshSessionService : Service() {
         credential: SshCredential,
         approval: HostKeyApproval,
         theme: TerminalThemeId,
+        jumpHost: HostProfile? = null,
+        jumpCredential: SshCredential? = null,
         cols: Int = 80,
         rows: Int = 24,
     ): LiveSshSession {
-        val sshSession = coreBridge.connect(
-            host = host.hostname,
-            port = host.port,
-            username = host.username,
-            credential = credential,
-            approval = approval,
-        )
-        val sessionId = "s-${UUID.randomUUID()}"
-        val controller = OrbitTerminalController(
-            initialCols = cols,
-            initialRows = rows,
-            initialTheme = theme,
-            onSendBytes = { bytes ->
-                serviceScope.launch {
-                    runCatching { sshSession.writeInput(bytes) }
+        var jumpSession: OrbitSshSession? = null
+        try {
+            if (jumpHost != null && jumpCredential != null) {
+                jumpSession = jumpCredential.use { jc ->
+                    coreBridge.connect(
+                        host = jumpHost.hostname,
+                        port = jumpHost.port,
+                        username = jumpHost.username,
+                        credential = jc,
+                        approval = approval,
+                    )
                 }
-            },
-            onResizePty = { newCols, newRows ->
-                serviceScope.launch {
-                    runCatching {
-                        sshSession.resizePty(
-                            cols = newCols.coerceAtLeast(1).toUInt(),
-                            rows = newRows.coerceAtLeast(1).toUInt(),
-                        )
-                    }
-                }
-            },
-        )
-        val live = LiveSshSession(
-            id = sessionId,
-            host = host,
-            sshSession = sshSession,
-            terminal = controller,
-        )
-        _sessions.update { it + live }
-        startSelfForeground()
+            }
 
-        runCatching {
-            coreBridge.openShell(
-                session = sshSession,
-                cols = cols,
-                rows = rows,
-                onOutput = { data -> controller.appendOutput(data) },
-                onClosed = { reason ->
-                    controller.markClosed()
-                    val msg = "\r\n\u001B[90m[Session closed: $reason]\u001B[0m\r\n"
-                    controller.appendOutput(msg.toByteArray(StandardCharsets.UTF_8))
-                    _sessions.update { list ->
-                        list.map {
-                            if (it.id == sessionId) {
-                                it.copy(status = SessionStatus.CLOSED, closedReason = reason)
-                            } else {
-                                it
-                            }
-                        }
-                    }
+            val sshSession = credential.use { cred ->
+                coreBridge.connect(
+                    host = host.hostname,
+                    port = host.port,
+                    username = host.username,
+                    credential = cred,
+                    approval = approval,
+                    jumpSession = jumpSession,
+                )
+            }
+
+            val sessionId = "s-${UUID.randomUUID()}"
+            val writer = SequentialSessionWriter(
+                scope = serviceScope,
+                onWriteBytes = { bytes -> sshSession.writeInput(bytes) },
+                onResizePty = { newCols, newRows ->
+                    sshSession.resizePty(
+                        cols = newCols.coerceAtLeast(1).toUInt(),
+                        rows = newRows.coerceAtLeast(1).toUInt(),
+                    )
                 },
             )
-        }.onFailure { err ->
-            controller.markClosed()
-            _sessions.update { list ->
-                list.map {
-                    if (it.id == sessionId) {
-                        it.copy(status = SessionStatus.ERROR, closedReason = err.message)
-                    } else {
-                        it
+            val controller = OrbitTerminalController(
+                initialCols = cols,
+                initialRows = rows,
+                initialTheme = theme,
+                onSendBytes = writer::enqueueBytes,
+                onResizePty = writer::enqueueResize,
+            )
+            val live = LiveSshSession(
+                id = sessionId,
+                host = host,
+                sshSession = sshSession,
+                jumpSshSession = jumpSession,
+                terminal = controller,
+                writer = writer,
+            )
+            _sessions.update { it + live }
+            startSelfAndEnterForeground(_sessions.value.size)
+
+            runCatching {
+                coreBridge.openShell(
+                    session = sshSession,
+                    cols = cols,
+                    rows = rows,
+                    onOutput = { data -> controller.appendOutput(data) },
+                    onClosed = { reason ->
+                        controller.markClosed()
+                        writer.close()
+                        stopForwardsForSession(sessionId)
+                        val msg = "\r\n\u001B[90m[Session closed: $reason]\u001B[0m\r\n"
+                        controller.appendOutput(msg.toByteArray(StandardCharsets.UTF_8))
+                        _sessions.update { list ->
+                            list.map {
+                                if (it.id == sessionId) {
+                                    it.copy(status = SessionStatus.CLOSED, closedReason = reason)
+                                } else {
+                                    it
+                                }
+                            }
+                        }
+                    },
+                )
+            }.onFailure { err ->
+                controller.markClosed()
+                writer.close()
+                _sessions.update { list ->
+                    list.map {
+                        if (it.id == sessionId) {
+                            it.copy(status = SessionStatus.ERROR, closedReason = err.message)
+                        } else {
+                            it
+                        }
                     }
                 }
             }
+            return live
+        } catch (t: Throwable) {
+            if (jumpSession != null) {
+                runCatching { jumpSession.disconnect() }
+                runCatching { jumpSession.close() }
+            }
+            throw t
         }
-        return live
     }
 
     fun applyThemeToAll(theme: TerminalThemeId) {
@@ -184,36 +240,101 @@ class SshSessionService : Service() {
         val removed = _sessions.value.firstOrNull { it.id == sessionId } ?: return
         _sessions.update { list -> list.filterNot { it.id == sessionId } }
         removed.terminal.markClosed()
+        removed.writer.close()
+        stopForwardsForSession(sessionId)
         serviceScope.launch {
-            runCatching { removed.sftpSession?.close() }
-            runCatching { removed.sshSession.disconnect() }
-            runCatching { removed.sshSession.close() }
+            closeNativeHandles(removed)
         }
-        if (_sessions.value.isEmpty()) {
+        val remaining = _sessions.value.size
+        if (remaining == 0) {
             stopForegroundCompat()
             stopSelf()
         } else {
-            updateForegroundNotification()
+            enterOrUpdateForeground(remaining)
         }
     }
 
     fun disconnectAll() {
-        disconnectAllInternal()
+        val snapshot = drainAllSessionsAndForwards()
+        serviceScope.launch {
+            snapshot.forEach { closeNativeHandles(it) }
+        }
         stopForegroundCompat()
         stopSelf()
     }
 
-    private fun disconnectAllInternal() {
+    suspend fun startLocalForward(rule: PortForwardRule): Result<Int> {
+        stopLocalForward(rule.id)
+        val live = _sessions.value.firstOrNull {
+            it.host.id == rule.hostId && it.status == SessionStatus.CONNECTED
+        } ?: return Result.failure(IllegalStateException("NO_ACTIVE_SESSION_FOR_HOST"))
+
+        return runCatching {
+            val handle = coreBridge.startLocalForward(
+                session = live.sshSession,
+                bindHost = rule.bindHost,
+                localPort = rule.localPort,
+                remoteHost = rule.remoteHost,
+                remotePort = rule.remotePort,
+            )
+            val boundPort = handle.boundPort().toInt()
+            runningForwards[rule.id] = RunningForward(
+                ruleId = rule.id,
+                hostId = rule.hostId,
+                sessionId = live.id,
+                handle = handle,
+                boundPort = boundPort,
+            )
+            syncActiveForwardState()
+            boundPort
+        }
+    }
+
+    fun stopLocalForward(ruleId: String) {
+        val removed = runningForwards.remove(ruleId) ?: return
+        runCatching { removed.handle.stop() }
+        runCatching { removed.handle.close() }
+        syncActiveForwardState()
+    }
+
+    private fun stopForwardsForSession(sessionId: String) {
+        val matching = runningForwards.values.filter { it.sessionId == sessionId }
+        if (matching.isEmpty()) return
+        matching.forEach { fwd ->
+            runningForwards.remove(fwd.ruleId)
+            runCatching { fwd.handle.stop() }
+            runCatching { fwd.handle.close() }
+        }
+        syncActiveForwardState()
+    }
+
+    private fun syncActiveForwardState() {
+        _activeForwards.value = runningForwards.values.associate { it.ruleId to it.boundPort }
+    }
+
+    private fun drainAllSessionsAndForwards(): List<LiveSshSession> {
+        runningForwards.values.forEach { fwd ->
+            runCatching { fwd.handle.stop() }
+            runCatching { fwd.handle.close() }
+        }
+        runningForwards.clear()
+        _activeForwards.value = emptyMap()
+
         val current = _sessions.value
         _sessions.value = emptyList()
         current.forEach { live ->
             live.terminal.markClosed()
-            serviceScope.launch {
-                runCatching { live.sftpSession?.close() }
-                runCatching { live.sshSession.disconnect() }
-                runCatching { live.sshSession.close() }
-            }
+            live.writer.close()
         }
+        return current
+    }
+
+    private suspend fun closeNativeHandles(live: LiveSshSession) {
+        runCatching { live.sftpSession?.close() }
+        runCatching { live.sshSession.disconnect() }
+        runCatching { live.sshSession.close() }
+        runCatching { live.jumpSshSession?.disconnect() }
+        runCatching { live.jumpSshSession?.close() }
     }
 
     suspend fun openOrRefreshSftp(sessionId: String, path: String? = null) {
@@ -221,9 +342,7 @@ class SshSessionService : Service() {
         val targetPath = path ?: current.currentSftpPath.ifBlank { "/" }
         updateSession(sessionId) { it.copy(sftpLoading = true, sftpError = null) }
         runCatching {
-            val sftp = current.sftpSession ?: withContext(Dispatchers.IO) {
-                current.sshSession.openSftp()
-            }
+            val sftp = current.sftpSession ?: current.sshSession.openSftp()
             val entries = coreBridge.listDir(sftp, targetPath)
             sftp to entries
         }.onSuccess { (sftp, entries) ->
@@ -246,23 +365,21 @@ class SshSessionService : Service() {
     suspend fun readSftpText(sessionId: String, path: String): Result<String> {
         val current = _sessions.value.firstOrNull { it.id == sessionId }
             ?: return Result.failure(IllegalStateException("Session not found"))
-        val sftp = current.sftpSession ?: withContext(Dispatchers.IO) {
-            current.sshSession.openSftp().also { opened ->
+        return runCatching {
+            val sftp = current.sftpSession ?: current.sshSession.openSftp().also { opened ->
                 updateSession(sessionId) { it.copy(sftpSession = opened) }
             }
+            coreBridge.readFileText(sftp, path)
         }
-        return runCatching { coreBridge.readFileText(sftp, path) }
     }
 
     suspend fun saveSftpTextAtomic(sessionId: String, path: String, content: String): Result<Unit> {
         val current = _sessions.value.firstOrNull { it.id == sessionId }
             ?: return Result.failure(IllegalStateException("Session not found"))
-        val sftp = current.sftpSession ?: withContext(Dispatchers.IO) {
-            current.sshSession.openSftp().also { opened ->
+        return runCatching {
+            val sftp = current.sftpSession ?: current.sshSession.openSftp().also { opened ->
                 updateSession(sessionId) { it.copy(sftpSession = opened) }
             }
-        }
-        return runCatching {
             coreBridge.writeFileAtomic(sftp, path, content.toByteArray(StandardCharsets.UTF_8))
         }
     }
@@ -274,13 +391,11 @@ class SshSessionService : Service() {
         }
         val current = _sessions.value.firstOrNull { it.id == sessionId }
             ?: return Result.failure(IllegalStateException("Session not found"))
-        val sftp = current.sftpSession ?: withContext(Dispatchers.IO) {
-            current.sshSession.openSftp().also { opened ->
-                updateSession(sessionId) { it.copy(sftpSession = opened) }
-            }
-        }
         val fullPath = if (parentPath.endsWith("/")) "$parentPath$cleanName" else "$parentPath/$cleanName"
         return runCatching {
+            val sftp = current.sftpSession ?: current.sshSession.openSftp().also { opened ->
+                updateSession(sessionId) { it.copy(sftpSession = opened) }
+            }
             coreBridge.mkdir(sftp, fullPath)
             openOrRefreshSftp(sessionId, parentPath)
         }
@@ -290,45 +405,39 @@ class SshSessionService : Service() {
         _sessions.update { list -> list.map { if (it.id == sessionId) transform(it) else it } }
     }
 
-    private fun startSelfForeground() {
+    private fun startSelfAndEnterForeground(count: Int) {
+        if (count <= 0) return
         val intent = Intent(this, SshSessionService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
             startService(intent)
         }
-        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        enterOrUpdateForeground(count)
+    }
+
+    private fun enterOrUpdateForeground(count: Int) {
+        if (count <= 0) return
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(_sessions.value.size), fgType)
-    }
-
-    private fun updateForegroundNotification() {
-        val count = _sessions.value.size
-        if (count == 0) return
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(count))
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(count), fgType)
     }
 
     private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "OrbitSSH Sessions",
+                getString(R.string.service_notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Keeps active SSH sessions alive in the background"
+                description = getString(R.string.service_notif_channel_desc)
                 setShowBadge(false)
             }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -356,13 +465,13 @@ class SshSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("OrbitSSH")
-            .setContentText("$count active SSH session(s)")
+            .setSmallIcon(R.drawable.ic_notification_terminal)
+            .setContentTitle(getString(R.string.service_notif_title))
+            .setContentText(getString(R.string.service_notif_body, count))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)
-            .addAction(0, "Disconnect All", disconnectPending)
+            .addAction(0, getString(R.string.service_notif_disconnect_all), disconnectPending)
             .build()
     }
 

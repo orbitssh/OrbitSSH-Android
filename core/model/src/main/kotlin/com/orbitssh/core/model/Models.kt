@@ -1,15 +1,14 @@
 package com.orbitssh.core.model
 
-enum class WorkspaceSpace {
-    PERSONAL,
-    TEAM,
-}
-
 enum class HostGroup(val id: String) {
     ALL("all"),
     PRODUCTION("prod"),
     EDGE("edge"),
-    DATABASE("db"),
+    DATABASE("db");
+
+    companion object {
+        fun fromId(id: String): HostGroup = entries.firstOrNull { it.id == id } ?: PRODUCTION
+    }
 }
 
 enum class HostFilter {
@@ -21,19 +20,17 @@ enum class HostFilter {
 enum class TerminalThemeId(val id: String, val displayName: String) {
     MIDNIGHT("midnight", "Midnight"),
     NORD("nord", "Nord"),
-    SOLARIZED("solarized", "Solarized"),
+    SOLARIZED("solarized", "Solarized");
+
+    companion object {
+        fun fromId(id: String): TerminalThemeId = entries.firstOrNull { it.id == id } ?: MIDNIGHT
+    }
 }
 
 enum class VaultSection {
     KEYCHAIN,
     SNIPPETS,
     FORWARDING,
-}
-
-enum class ForwardType(val code: String) {
-    LOCAL("L"),
-    REMOTE("R"),
-    DYNAMIC("D"),
 }
 
 enum class HostKeyTrustOutcome {
@@ -53,30 +50,35 @@ data class HostProfile(
     val favorite: Boolean = false,
     val lastConnectedAt: Long? = null,
     val authKeyId: String? = null,
-    val jumpHostLabel: String? = null,
-    val space: WorkspaceSpace = WorkspaceSpace.PERSONAL,
+    val authPasswordId: String? = null,
+    val jumpHostId: String? = null,
 ) {
     val trustKey: String
-        get() {
-            val normalized = hostname.trim().removePrefix("[").removeSuffix("]").lowercase()
-            return "[$normalized]:$port"
-        }
+        get() = HostPolicy.canonicalTrustKey(hostname, port)
 }
 
+/**
+ * Public/metadata view of an SSH key in UI state.
+ * Raw private key bytes NEVER reside in this model; they are encrypted in `:core:storage`
+ * and decrypted into a zeroizable [ByteArray] only during authentication.
+ */
 data class KeychainKey(
     val id: String,
     val name: String,
     val algorithm: String,
     val fingerprintSha256: String,
     val publicKeyOpenSsh: String,
-    val privateKeyOpenSsh: String = "",
 )
 
+/**
+ * Public/metadata view of a saved SSH password in UI state.
+ * Secret password bytes live exclusively encrypted inside `:core:storage`.
+ */
 data class KeychainPassword(
     val id: String,
     val name: String,
     val username: String,
-    val updatedDate: String,
+    val updatedAtEpochMs: Long,
 )
 
 data class SnippetItem(
@@ -88,16 +90,29 @@ data class SnippetItem(
 
 data class PortForwardRule(
     val id: String,
-    val type: ForwardType,
-    val summary: String,
-    val hostLabel: String,
-    val enabled: Boolean = false,
-)
+    val name: String,
+    val hostId: String,
+    val bindHost: String = "127.0.0.1",
+    val localPort: Int,
+    val remoteHost: String,
+    val remotePort: Int,
+) {
+    val summary: String
+        get() = "$bindHost:$localPort → $remoteHost:$remotePort"
+}
 
 data class KnownHostPin(
     val trustKey: String,
     val algorithm: String,
     val fingerprintSha256: String,
+    val pinnedAtEpochMs: Long = 0L,
+)
+
+data class AppPreferences(
+    val terminalTheme: TerminalThemeId = TerminalThemeId.MIDNIGHT,
+    val terminalFontSizeSp: Int = 13,
+    val biometricEnabled: Boolean = false,
+    val autoLockTimeoutSeconds: Int = 60,
 )
 
 data class RemoteFileEntry(

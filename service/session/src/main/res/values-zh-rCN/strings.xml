@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_notif_channel_name">活跃 SSH 会话</string>
+    <string name="service_notif_channel_desc">在后台保持活跃的 SSH 终端与 SFTP 连接</string>
+    <string name="service_notif_title">OrbitSSH</string>
+    <string name="service_notif_body">当前活跃 SSH 会话：%1$d</string>
+    <string name="service_notif_disconnect_all">全部断开</string>
+</resources>

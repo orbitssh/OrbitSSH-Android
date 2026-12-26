@@ -35,6 +35,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,7 +49,6 @@ import androidx.compose.ui.unit.sp
 import com.orbitssh.core.model.HostFilter
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
-import com.orbitssh.core.model.WorkspaceSpace
 import com.orbitssh.mobile.R
 import com.orbitssh.mobile.ui.OrbitUiState
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
@@ -57,7 +57,6 @@ import com.orbitssh.mobile.ui.theme.OrbitMidnight
 fun HostsScreen(
     state: OrbitUiState,
     connectedHostIds: Set<String>,
-    onToggleSpace: () -> Unit,
     onAddHost: () -> Unit,
     onQueryChange: (String) -> Unit,
     onFilterSelect: (HostFilter) -> Unit,
@@ -68,6 +67,7 @@ fun HostsScreen(
     modifier: Modifier = Modifier,
 ) {
     val hosts = state.visibleHosts
+    val hostNamesById = remember(state.hosts) { state.hosts.associate { it.id to it.name } }
 
     Column(
         modifier = modifier
@@ -104,38 +104,36 @@ fun HostsScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Surface(
-                        onClick = onToggleSpace,
                         shape = RoundedCornerShape(999.dp),
                         color = OrbitMidnight.Panel,
                         border = BorderStroke(1.dp, OrbitMidnight.Border),
                     ) {
                         Text(
-                            text = stringResource(
-                                if (state.hostSpace == WorkspaceSpace.TEAM) R.string.space_team
-                                else R.string.space_personal,
-                            ) + " ▾",
-                            color = if (state.hostSpace == WorkspaceSpace.TEAM) OrbitMidnight.Primary else OrbitMidnight.Muted,
-                            fontSize = 12.sp,
+                            text = stringResource(R.string.local_encrypted_badge),
+                            color = OrbitMidnight.Muted,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         )
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                Surface(
-                    onClick = onAddHost,
-                    shape = RoundedCornerShape(10.dp),
-                    color = OrbitMidnight.Primary,
-                    modifier = Modifier.size(44.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = stringResource(R.string.add_host),
-                            tint = OrbitMidnight.OnPrimary,
-                        )
+                if (!state.alternateWorkspaceActive) {
+                    Surface(
+                        onClick = onAddHost,
+                        shape = RoundedCornerShape(10.dp),
+                        color = OrbitMidnight.Primary,
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = stringResource(R.string.add_host),
+                                tint = OrbitMidnight.OnPrimary,
+                            )
+                        }
                     }
                 }
             }
@@ -150,20 +148,6 @@ fun HostsScreen(
                     Text(
                         text = stringResource(R.string.alt_workspace_banner),
                         color = OrbitMidnight.Warning,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-            } else if (state.hostSpace == WorkspaceSpace.TEAM) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = OrbitMidnight.Primary.copy(alpha = 0.10f),
-                    border = BorderStroke(1.dp, OrbitMidnight.Primary.copy(alpha = 0.25f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = stringResource(R.string.team_role_banner),
-                        color = OrbitMidnight.Primary,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     )
@@ -292,8 +276,10 @@ fun HostsScreen(
                 items(hosts, key = { it.id }) { host ->
                     val isLive = host.id in connectedHostIds
                     val isPinned = state.knownHostPins.containsKey(host.trustKey)
+                    val jumpLabel = host.jumpHostId?.let { hostNamesById[it] }
                     HostCard(
                         host = host,
+                        jumpHostLabel = jumpLabel,
                         isLive = isLive,
                         isPinned = isPinned,
                         onConnect = { onConnectHost(host, false) },
@@ -311,6 +297,7 @@ fun HostsScreen(
 @Composable
 private fun HostCard(
     host: HostProfile,
+    jumpHostLabel: String?,
     isLive: Boolean,
     isPinned: Boolean,
     onConnect: () -> Unit,
@@ -408,7 +395,7 @@ private fun HostCard(
                         .weight(1f)
                         .horizontalScroll(rememberScrollState()),
                 ) {
-                    host.jumpHostLabel?.let { jump ->
+                    jumpHostLabel?.let { jump ->
                         Surface(
                             shape = RoundedCornerShape(6.dp),
                             color = OrbitMidnight.Primary.copy(alpha = 0.12f),
@@ -422,7 +409,7 @@ private fun HostCard(
                             )
                         }
                     }
-                    host.tags.take(2).forEach { tag ->
+                    host.tags.take(3).forEach { tag ->
                         Surface(
                             shape = RoundedCornerShape(6.dp),
                             color = OrbitMidnight.Control,

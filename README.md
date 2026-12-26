@@ -14,57 +14,67 @@
 
 ## Architecture
 
-OrbitSSH Android is built as a standalone, clean multi-module project with **zero billing, subscription, or payment UI**.
+OrbitSSH Android is built as a standalone multi-module project with **zero billing, subscription, or payment UI**.
 
 | Layer | Technology | Responsibility |
 | --- | --- | --- |
-| **SSH / SFTP / Crypto Core** | Rust `orbitssh-core` (`russh`, `russh-sftp`, `ring`, `zeroize`, `UniFFI`) | Async SSH transport, host key verification, Ed25519 key generation, atomic SFTP saves (`.partial` → rename) |
-| **Terminal Engine** | Termux `terminal-emulator` + `terminal-view` (Apache-2.0) | Native Canvas rendering, ANSI/24-bit color, CJK width, IME compatibility, extra-keys bar, multi-line paste confirmation |
-| **Session Lifecycle** | `SshSessionService` (`ForegroundService`) | Keeps multiple concurrent SSH & SFTP sessions alive across rotation and backgrounding |
-| **UI & State** | Kotlin + Jetpack Compose (Material 3) + `ViewModel` / `StateFlow` | Midnight design language aligned with OrbitSSH Desktop; 4-tab layout (`Hosts`, `Sessions`, `Vault`, `Settings`) |
-| **Localization** | Android string resources (`en`, `zh-rCN`) | Zero hardcoded UI strings |
+| **SSH / SFTP / Tunnel Core** | Rust `orbitssh-core` (`russh`, `russh-sftp`, `ring`, `zeroize`, async `UniFFI`) | Non-blocking async SSH transport, decoupled TOFU verification, Jump Host (`direct-tcpip`), Local Port Forwarding (`-L`), Ed25519 keygen/import, atomic SFTP saves (`posix-rename@openssh.com` + mode preservation) |
+| **Encrypted Local Vault** | `:core:storage` (`SQLite` WAL + Android Keystore `AES-256-GCM` + `PBKDF2-HMAC-SHA256`) | Persists hosts, pinned host fingerprints, snippets, port-forward rules, and hardware-encrypted private keys/passwords; supports primary App Lock, Biometric Unlock, and isolated Duress workspace |
+| **Terminal Engine** | Termux `terminal-emulator` + `terminal-view` (Apache-2.0) | Native Canvas rendering, ANSI/24-bit color, CJK Pinyin composing overlay, long-press/transcript copy, sticky extra-keys bar, multi-line paste confirmation |
+| **Session Lifecycle** | `SshSessionService` (`ForegroundService` `specialUse`) + `SessionRepository` | Sequential FIFO input channel per session, background survival without Android 15 6-hour `dataSync` cap, graceful SSH disconnect on service teardown |
+| **UI & Localization** | Kotlin + Jetpack Compose (Material 3) + bilingual resources (`en`, `zh-rCN`) | Midnight design language aligned with OrbitSSH Desktop; zero hardcoded UI strings |
 
 ## Module Structure
 
 ```text
 OrbitSSH-Android/
 ├── rust/
-│   ├── orbitssh-core/     # russh + russh-sftp + keygen + UniFFI exports
-│   └── uniffi-bindgen/    # Kotlin binding generator
+│   ├── orbitssh-core/     # Async russh + russh-sftp + keygen + jump/forwarding + E2E tests
+│   └── uniffi-bindgen/    # Kotlin UniFFI binding generator
 ├── core/
-│   ├── model/             # Pure Kotlin domain models & host/trust policies
-│   ├── bridge/            # UniFFI Kotlin bindings & coroutine adapter
-│   └── terminal/          # Termux native terminal wrapper, themes, extra keys, paste guard
+│   ├── model/             # Pure Kotlin domain models & host/trust/forwarding policies
+│   ├── bridge/            # Auto-triggered Gradle->Rust build, R8 rules & zeroizing coroutine bridge
+│   ├── storage/           # SQLite WAL + Android Keystore AES-256-GCM + PBKDF2 lock verifier
+│   └── terminal/          # Termux Canvas view, CJK IME composition, themes, extra keys, paste guard
 ├── service/
-│   └── session/           # ForegroundService & multi-session manager
-└── app/                   # Compose UI, Midnight theme, OrbitViewModel, i18n
+│   └── session/           # specialUse ForegroundService, FIFO writer & SessionRepository
+└── app/                   # Compose UI, Midnight theme, OrbitViewModel, BiometricPrompt, i18n
 ```
 
 ## Build from Source
 
-Prerequisites: JDK 17, Android SDK 35 (`build-tools;35.0.0`, `ndk;27.2.12479018`), Rust with `aarch64-linux-android` & `x86_64-linux-android` targets, and `cargo-ndk`.
+Prerequisites: JDK 17, Android SDK 35 (`build-tools;35.0.0`, `ndk;27.2.12479018`), Rust with `aarch64-linux-android`, `armv7-linux-androideabi`, and `x86_64-linux-android` targets, and `cargo-ndk`.
+
+Gradle automatically compiles `orbitssh-core` for Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`) and generates Kotlin UniFFI bindings via `:core:bridge:buildRustAndroid` before compiling Kotlin:
 
 ```sh
-# 1. Run Rust unit tests
+# 1. Run Rust unit & end-to-end SSH/SFTP integration tests
 cd rust && cargo test --locked && cd ..
 
-# 2. Generate Kotlin UniFFI bindings and cross-compile Android .so libraries
-./scripts/build-rust-android.sh
-
-# 3. Run Android unit tests, Lint, and assemble debug APK
-./gradlew --no-daemon :core:model:test :core:terminal:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+# 2. Run all Gradle unit tests, Lint, Debug APK, and R8-minified Release APK
+./gradlew --no-daemon \
+  :core:model:test \
+  :core:storage:testDebugUnitTest \
+  :core:terminal:testDebugUnitTest \
+  :service:session:testDebugUnitTest \
+  :app:testDebugUnitTest \
+  :app:lintDebug \
+  :app:assembleDebug \
+  :app:assembleRelease
 ```
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+Outputs:
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
+- R8-minified Release APK: `app/build/outputs/apk/release/app-release.apk`
 
 ## Security Baseline
 
-- `android:allowBackup="false"`, `android:usesCleartextTraffic="false"`, and `FLAG_SECURE` enabled on `MainActivity`.
-- Strict host key verification: TOFU prompt for new hosts, hard block when a pinned fingerprint changes.
-- Atomic remote file saves via sibling `.orbitssh-<uuid>.partial` temp file and rename.
-- Multi-line paste confirmation dialog and control-character filtering.
-- Private key and password buffers zeroized in Rust via `zeroize::Zeroizing`.
-- No in-app purchases, pricing, or checkout flows.
+- `android:allowBackup="false"`, `android:usesCleartextTraffic="false"`, and `FLAG_SECURE` enforced on `MainActivity`.
+- Hardware-backed Android Keystore `AES-256-GCM` encryption (with per-record AAD) for SSH private keys, saved passwords, and lock verifiers; plaintext secrets are passed as `ByteArray` / `Vec<u8>` and zeroized immediately after use.
+- Strict host key verification: async TOFU prompt (decoupled from network handshake timeout) and hard block when a pinned fingerprint changes, with fingerprint inspection and revocation in Settings.
+- Atomic remote file saves via sibling `.orbitssh-<uuid>.partial`, permission preservation, and `posix-rename@openssh.com` (with safe backup-swap fallback for legacy SFTP v3 servers).
+- Real `PBKDF2-HMAC-SHA256` (210,000 iterations) App Lock, Android `BiometricPrompt` unlock, idle background auto-lock, and separate Duress password disconnecting live sessions into an isolated workspace.
+- Zero in-app purchases, pricing, or checkout flows.
 
 ## License
 
