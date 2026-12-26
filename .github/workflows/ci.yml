@@ -31,7 +31,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Cache Cargo
         uses: actions/cache@v4
@@ -64,7 +64,7 @@ jobs:
         run: cargo test --locked
 
       - name: Build Rust Android libraries & UniFFI bindings
-        run: ./scripts/build-rust-android.sh --abis arm64-v8a,x86_64
+        run: ./scripts/build-rust-android.sh --abis arm64-v8a,armeabi-v7a,x86_64
 
       - name: Run Gradle tests, lint, and assemble debug APK
         run: ./gradlew --no-daemon --console=plain :core:model:test :core:terminal:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
@@ -74,7 +74,10 @@ jobs:
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK"
-          unzip -l "$APK" | grep -E "lib/(arm64-v8a|x86_64)/liborbitssh_core\.so"
+          unzip -l "$APK" | grep "lib/arm64-v8a/liborbitssh_core.so"
+          unzip -l "$APK" | grep "lib/armeabi-v7a/liborbitssh_core.so"
+          unzip -l "$APK" | grep "lib/x86_64/liborbitssh_core.so"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$APK"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           mkdir -p artifacts
           cp "$APK" artifacts/OrbitSSH-android-debug.apk

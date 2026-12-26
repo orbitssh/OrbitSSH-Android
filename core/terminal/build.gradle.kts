@@ -30,7 +30,6 @@ dependencies {
     api(project(":core:model"))
     api(libs.termux.terminal.emulator)
     api(libs.termux.terminal.view)
-    implementation(libs.guava.listenablefuture.empty)
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

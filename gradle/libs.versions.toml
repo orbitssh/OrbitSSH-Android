@@ -8,7 +8,6 @@ lifecycle = "2.9.0"
 coroutines = "1.10.2"
 jna = "5.19.1"
 termux = "v0.118.3"
-guavaEmpty = "9999.0-empty-to-avoid-conflict-with-guava"
 junit = "4.13.2"
 
 [libraries]
@@ -27,7 +26,6 @@ kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-t
 jna-android = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 termux-terminal-emulator = { module = "com.github.termux.termux-app:terminal-emulator", version.ref = "termux" }
 termux-terminal-view = { module = "com.github.termux.termux-app:terminal-view", version.ref = "termux" }
-guava-listenablefuture-empty = { module = "com.google.guava:listenablefuture", version.ref = "guavaEmpty" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

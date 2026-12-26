@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RUST_DIR="$ROOT_DIR/rust"
 JNI_OUT="$ROOT_DIR/core/bridge/src/main/jniLibs"
 KT_OUT="$ROOT_DIR/core/bridge/src/main/java"
-ABIS=("arm64-v8a" "x86_64")
+ABIS=("arm64-v8a" "armeabi-v7a" "x86_64")
 
 if [[ "${1:-}" == "--abis" && -n "${2:-}" ]]; then
   IFS=',' read -r -a ABIS <<< "$2"
