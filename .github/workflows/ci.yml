@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 45
     env:
       ANDROID_NDK_VERSION: "27.2.12479018"
+      ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL: "5"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
