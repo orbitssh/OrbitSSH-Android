@@ -23,7 +23,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -43,12 +47,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.mobile.security.BiometricUnlockHelper
+import com.orbitssh.mobile.ui.CloudErrorMessages
 import com.orbitssh.mobile.ui.MainTab
 import com.orbitssh.mobile.ui.OrbitViewModel
 import com.orbitssh.mobile.ui.screens.ConnectAuthDialog
@@ -137,6 +143,30 @@ private fun OrbitAndroidApp(
     val usePasswordLabel = stringResource(R.string.use_password)
     val noSessionsText = stringResource(R.string.no_sessions)
     val connectFailedText = stringResource(R.string.connect_failed)
+
+    val cloudSignedInToast = stringResource(R.string.cloud_signed_in_toast)
+    val cloudSignedOutToast = stringResource(R.string.cloud_signed_out_toast)
+    val cloudSyncDoneTemplate = stringResource(R.string.cloud_sync_done_fmt, 999991, 999992)
+    val cloudTeamsLoadedTemplate = stringResource(R.string.cloud_teams_loaded_fmt, 999991, 999992)
+    val cloudTeamsEmptyToast = stringResource(R.string.cloud_teams_empty)
+    val cloudErrorMessages = CloudErrorMessages(
+        invalidCredentials = stringResource(R.string.cloud_err_invalid_cred),
+        invalidMfa = stringResource(R.string.cloud_err_mfa),
+        sessionExpired = stringResource(R.string.cloud_err_expired),
+        syncNotEnabled = stringResource(R.string.cloud_err_not_enabled),
+        badMasterPassword = stringResource(R.string.cloud_err_master_pwd),
+        conflict = stringResource(R.string.cloud_err_conflict),
+        rateLimited = stringResource(R.string.cloud_err_rate_limit),
+    )
+
+    val ensureNotifPerm: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     LaunchedEffect(state.bannerMessage) {
         val msg = state.bannerMessage
@@ -244,18 +274,33 @@ private fun OrbitAndroidApp(
                     state = state,
                     connectedHostIds = connectedHostIds,
                     onAddHost = { showNewHostDialog = true },
+                    onQuickCloudClick = {
+                        if (state.cloudAccount != null && state.hasSavedCloudMasterPassword) {
+                            viewModel.syncOrbitCloudNow(
+                                masterPasswordInput = null,
+                                rememberMasterPassword = false,
+                                doneMessageFmt = { h, k ->
+                                    cloudSyncDoneTemplate
+                                        .replace("999991", h.toString())
+                                        .replace("999992", k.toString())
+                                },
+                                errors = cloudErrorMessages,
+                            )
+                        } else {
+                            viewModel.selectTab(MainTab.SETTINGS)
+                        }
+                    },
                     onQueryChange = viewModel::setHostQuery,
                     onFilterSelect = viewModel::setHostFilter,
                     onGroupSelect = viewModel::setHostGroup,
                     onToggleFavorite = viewModel::toggleFavorite,
                     onConnectHost = { host, openSftp ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-                            PackageManager.PERMISSION_GRANTED
-                        ) {
-                            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
+                        ensureNotifPerm()
                         viewModel.beginConnectHost(host, openSftp)
+                    },
+                    onConnectTeamHost = { teamHost, openSftp ->
+                        ensureNotifPerm()
+                        viewModel.beginConnectTeamHost(teamHost, openSftp)
                     },
                     onEditHost = { host -> editingHost = host },
                 )
@@ -266,6 +311,7 @@ private fun OrbitAndroidApp(
                     onSelectSession = { id -> viewModel.setActiveSession(id, state.activeSessionSftpMode) },
                     onCloseSession = viewModel::closeSession,
                     onToggleSftpMode = viewModel::toggleSftpMode,
+                    onToggleSftpHiddenFiles = viewModel::toggleSftpShowHiddenFiles,
                     onFontSizeDelta = viewModel::adjustFontSize,
                     onOpenSnippets = { showSnippetsDialog = true },
                     onGoHosts = { viewModel.selectTab(MainTab.HOSTS) },
@@ -273,6 +319,12 @@ private fun OrbitAndroidApp(
                     onReadSftpFile = viewModel::readSftpFile,
                     onSaveSftpFile = viewModel::saveSftpFile,
                     onCreateSftpDir = viewModel::createSftpDir,
+                    onRenameSftpEntry = viewModel::renameSftpEntry,
+                    onChmodSftpEntry = viewModel::chmodSftpEntry,
+                    onDeleteSftpEntry = viewModel::deleteSftpEntry,
+                    onUploadSftpStream = viewModel::uploadSftpStream,
+                    onDownloadSftpStream = viewModel::downloadSftpStream,
+                    onCancelSftpTransfer = viewModel::cancelSftpTransfer,
                     onBannerMessage = viewModel::postBanner,
                 )
 
@@ -313,6 +365,38 @@ private fun OrbitAndroidApp(
 
                 MainTab.SETTINGS -> SettingsScreen(
                     state = state,
+                    onCloudSignIn = { email, pwd ->
+                        viewModel.signInOrbitCloud(email, pwd, cloudSignedInToast, cloudErrorMessages)
+                    },
+                    onCloudVerifyMfa = { code, useYubi ->
+                        viewModel.verifyOrbitCloudMfa(code, useYubi, cloudSignedInToast, cloudErrorMessages)
+                    },
+                    onCloudDismissMfa = viewModel::dismissCloudMfa,
+                    onCloudSignOut = { viewModel.signOutOrbitCloud(cloudSignedOutToast) },
+                    onCloudSyncNow = { masterPwd, rememberMaster ->
+                        viewModel.syncOrbitCloudNow(
+                            masterPasswordInput = masterPwd,
+                            rememberMasterPassword = rememberMaster,
+                            doneMessageFmt = { h, k ->
+                                cloudSyncDoneTemplate
+                                    .replace("999991", h.toString())
+                                    .replace("999992", k.toString())
+                            },
+                            errors = cloudErrorMessages,
+                        )
+                    },
+                    onCloudUnlockTeams = { accountPwd ->
+                        viewModel.unlockOrbitTeams(
+                            accountPasswordInput = accountPwd,
+                            loadedFmt = { t, h ->
+                                cloudTeamsLoadedTemplate
+                                    .replace("999991", t.toString())
+                                    .replace("999992", h.toString())
+                            },
+                            emptyTeamsToast = cloudTeamsEmptyToast,
+                            errors = cloudErrorMessages,
+                        )
+                    },
                     onSetPrimaryLockPassword = { pwd ->
                         viewModel.configurePrimaryLockPassword(pwd, lockMinCharsText, lockSavedText)
                     },
@@ -354,12 +438,14 @@ private fun OrbitAndroidApp(
             onSave = { name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId ->
                 val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                 val host = if (existing != null) {
+                    val keepCustomGroup = if (group == existing.group) existing.customGroupRaw else null
                     existing.copy(
                         name = name.trim().ifEmpty { hostname.trim() },
                         hostname = hostname.trim(),
                         port = port,
                         username = username.trim(),
                         group = group,
+                        customGroupRaw = keepCustomGroup,
                         tags = tags,
                         authKeyId = authKeyId,
                         authPasswordId = authPasswordId,
@@ -400,6 +486,75 @@ private fun OrbitAndroidApp(
             onDismiss = viewModel::dismissConnectDialog,
             onSubmit = { secret, jumpSecret ->
                 viewModel.submitConnect(secret, jumpSecret, connectFailedText)
+            },
+        )
+    }
+
+    val pendingTeamConnect = state.pendingTeamConnect
+    if (pendingTeamConnect != null) {
+        var accountPwd by remember(pendingTeamConnect.teamHost.hostId) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = viewModel::dismissConnectDialog,
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Text(
+                    stringResource(R.string.team_connect_title, pendingTeamConnect.teamHost.name),
+                    color = OrbitMidnight.Foreground,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        stringResource(R.string.team_connect_desc),
+                        color = OrbitMidnight.Muted,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = accountPwd,
+                        onValueChange = { accountPwd = it },
+                        label = { Text(stringResource(R.string.cloud_account_pwd_label), fontSize = 12.sp) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = OrbitMidnight.Primary,
+                            unfocusedBorderColor = OrbitMidnight.Border,
+                            focusedContainerColor = OrbitMidnight.Canvas,
+                            unfocusedContainerColor = OrbitMidnight.Canvas,
+                            focusedTextColor = OrbitMidnight.Foreground,
+                            unfocusedTextColor = OrbitMidnight.Foreground,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    val err = state.connectError
+                    if (!err.isNullOrBlank()) {
+                        Text(err, color = OrbitMidnight.Danger, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !state.connectBusy && accountPwd.isNotEmpty(),
+                    onClick = {
+                        val pw = accountPwd
+                        accountPwd = ""
+                        viewModel.submitTeamConnect(pw, cloudErrorMessages, connectFailedText)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Primary,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(if (state.connectBusy) R.string.connecting else R.string.connect))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !state.connectBusy,
+                    onClick = viewModel::dismissConnectDialog,
+                ) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
             },
         )
     }

@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withTimeout
+import java.io.InputStream
+import java.io.OutputStream
 
 interface SessionRepository {
     val sessions: StateFlow<List<LiveSshSession>>
@@ -52,6 +54,23 @@ interface SessionRepository {
     suspend fun readSftpText(sessionId: String, path: String): Result<String>
     suspend fun saveSftpTextAtomic(sessionId: String, path: String, content: String): Result<Unit>
     suspend fun createSftpDir(sessionId: String, parentPath: String, name: String): Result<Unit>
+    suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String): Result<Unit>
+    suspend fun chmodSftpEntry(sessionId: String, path: String, octalMode: Int): Result<Unit>
+    suspend fun deleteSftpEntry(sessionId: String, path: String): Result<Unit>
+    suspend fun uploadSftpStream(
+        sessionId: String,
+        remoteDirPath: String,
+        fileName: String,
+        totalBytes: Long,
+        openInput: () -> InputStream?,
+    ): Result<Unit>
+    suspend fun downloadSftpStream(
+        sessionId: String,
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+    ): Result<Unit>
+    fun cancelSftpTransfer(sessionId: String)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -165,6 +184,46 @@ class AndroidSessionRepository(
         val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
         return svc.createSftpDir(sessionId, parentPath, name)
     }
+
+    override suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String): Result<Unit> {
+        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
+        return svc.renameSftpEntry(sessionId, oldPath, newName)
+    }
+
+    override suspend fun chmodSftpEntry(sessionId: String, path: String, octalMode: Int): Result<Unit> {
+        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
+        return svc.chmodSftpEntry(sessionId, path, octalMode)
+    }
+
+    override suspend fun deleteSftpEntry(sessionId: String, path: String): Result<Unit> {
+        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
+        return svc.deleteSftpEntry(sessionId, path)
+    }
+
+    override suspend fun uploadSftpStream(
+        sessionId: String,
+        remoteDirPath: String,
+        fileName: String,
+        totalBytes: Long,
+        openInput: () -> InputStream?,
+    ): Result<Unit> {
+        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
+        return svc.uploadSftpStream(sessionId, remoteDirPath, fileName, totalBytes, openInput)
+    }
+
+    override suspend fun downloadSftpStream(
+        sessionId: String,
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+    ): Result<Unit> {
+        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
+        return svc.downloadSftpStream(sessionId, remoteFilePath, fileName, openOutput)
+    }
+
+    override fun cancelSftpTransfer(sessionId: String) {
+        serviceRef.value?.cancelSftpTransfer(sessionId)
+    }
 }
 
 class NoOpSessionRepository : SessionRepository {
@@ -209,4 +268,30 @@ class NoOpSessionRepository : SessionRepository {
 
     override suspend fun createSftpDir(sessionId: String, parentPath: String, name: String): Result<Unit> =
         Result.failure(UnsupportedOperationException())
+
+    override suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException())
+
+    override suspend fun chmodSftpEntry(sessionId: String, path: String, octalMode: Int): Result<Unit> =
+        Result.failure(UnsupportedOperationException())
+
+    override suspend fun deleteSftpEntry(sessionId: String, path: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException())
+
+    override suspend fun uploadSftpStream(
+        sessionId: String,
+        remoteDirPath: String,
+        fileName: String,
+        totalBytes: Long,
+        openInput: () -> InputStream?,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException())
+
+    override suspend fun downloadSftpStream(
+        sessionId: String,
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException())
+
+    override fun cancelSftpTransfer(sessionId: String) = Unit
 }

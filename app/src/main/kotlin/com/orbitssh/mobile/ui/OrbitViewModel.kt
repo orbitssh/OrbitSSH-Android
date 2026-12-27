@@ -17,14 +17,23 @@ import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.KeychainKey
 import com.orbitssh.core.model.KeychainPassword
 import com.orbitssh.core.model.KnownHostPin
+import com.orbitssh.core.model.OrbitCloudAccountState
+import com.orbitssh.core.model.OrbitTeamSummary
 import com.orbitssh.core.model.PortForwardRule
 import com.orbitssh.core.model.SnippetItem
+import com.orbitssh.core.model.TeamSharedHost
 import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.core.model.VaultSection
 import com.orbitssh.core.storage.AppLockVerifier
 import com.orbitssh.core.storage.SqliteVaultStorage
 import com.orbitssh.core.storage.UnlockMatch
 import com.orbitssh.core.storage.VaultStorage
+import com.orbitssh.mobile.BuildConfig
+import com.orbitssh.mobile.cloud.HttpsOrbitCloudTransport
+import com.orbitssh.mobile.cloud.OrbitCloudErrorCode
+import com.orbitssh.mobile.cloud.OrbitCloudException
+import com.orbitssh.mobile.cloud.OrbitCloudSyncEngine
+import com.orbitssh.mobile.cloud.OrbitCloudTransport
 import com.orbitssh.service.session.AndroidSessionRepository
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionRepository
@@ -37,6 +46,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uniffi.orbitssh_core.HostKeyDecision
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets
@@ -55,6 +66,17 @@ data class PendingConnectRequest(
     val jumpHost: HostProfile?,
 )
 
+data class PendingTeamConnectRequest(
+    val teamHost: TeamSharedHost,
+    val openSftp: Boolean,
+)
+
+data class PendingCloudMfaState(
+    val email: String,
+    val challenge: String,
+    val methods: List<String>,
+)
+
 data class PendingTofuState(
     val host: String,
     val port: Int,
@@ -69,6 +91,16 @@ data class KeyChangedAlertState(
     val port: Int,
     val pinnedFingerprint: String,
     val actualFingerprint: String,
+)
+
+data class CloudErrorMessages(
+    val invalidCredentials: String,
+    val invalidMfa: String,
+    val sessionExpired: String,
+    val syncNotEnabled: String,
+    val badMasterPassword: String,
+    val conflict: String,
+    val rateLimited: String,
 )
 
 data class OrbitUiState(
@@ -92,15 +124,23 @@ data class OrbitUiState(
     val terminalTheme: TerminalThemeId = TerminalThemeId.MIDNIGHT,
     val terminalFontSizeSp: Int = 13,
     val biometricEnabled: Boolean = false,
+    val sftpShowHiddenFiles: Boolean = false,
     val coreVersion: String = "...",
     val generatingKey: Boolean = false,
     val activeSessionId: String? = null,
     val activeSessionSftpMode: Boolean = false,
     val pendingConnect: PendingConnectRequest? = null,
+    val pendingTeamConnect: PendingTeamConnectRequest? = null,
     val connectBusy: Boolean = false,
     val connectError: String? = null,
     val tofuPrompt: PendingTofuState? = null,
     val keyChangedAlert: KeyChangedAlertState? = null,
+    val cloudAccount: OrbitCloudAccountState? = null,
+    val hasSavedCloudMasterPassword: Boolean = false,
+    val cloudBusy: Boolean = false,
+    val cloudMfaChallenge: PendingCloudMfaState? = null,
+    val teams: List<OrbitTeamSummary> = emptyList(),
+    val teamSharedHosts: List<TeamSharedHost> = emptyList(),
     val bannerMessage: String? = null,
 ) {
     val visibleHosts: List<HostProfile>
@@ -109,15 +149,36 @@ data class OrbitUiState(
         } else {
             HostPolicy.filterHosts(hosts, hostFilter, hostGroup, hostQuery)
         }
+
+    val visibleTeamHosts: List<TeamSharedHost>
+        get() {
+            if (alternateWorkspaceActive || hostFilter != HostFilter.ALL) return emptyList()
+            val q = hostQuery.trim()
+            if (q.isEmpty()) return teamSharedHosts
+            return teamSharedHosts.filter { th ->
+                th.name.contains(q, ignoreCase = true) ||
+                    th.hostname.contains(q, ignoreCase = true) ||
+                    th.username.contains(q, ignoreCase = true) ||
+                    th.teamName.contains(q, ignoreCase = true)
+            }
+        }
 }
 
 class OrbitViewModel(
     private val storage: VaultStorage,
     private val sessionRepo: SessionRepository,
     private val coreBridge: OrbitCoreBridge = OrbitCoreBridge(),
+    cloudTransport: OrbitCloudTransport = HttpsOrbitCloudTransport(),
     private val clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
     ioDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : ViewModel() {
+
+    private val cloudEngine = OrbitCloudSyncEngine(
+        storage = storage,
+        coreBridge = coreBridge,
+        transport = cloudTransport,
+        appVersion = BuildConfig.VERSION_NAME,
+    )
 
     private val _state = MutableStateFlow(OrbitUiState())
     val state: StateFlow<OrbitUiState> = _state.asStateFlow()
@@ -129,29 +190,36 @@ class OrbitViewModel(
 
     init {
         viewModelScope.launch(ioDispatcher) {
-            val snap = storage.loadSnapshot()
-            _state.update {
-                it.copy(
-                    vaultLoaded = true,
-                    hosts = snap.hosts,
-                    knownHostPins = snap.knownHostPins,
-                    keys = snap.keys,
-                    passwords = snap.passwords,
-                    snippets = snap.snippets,
-                    forwards = snap.forwards,
-                    terminalTheme = snap.preferences.terminalTheme,
-                    terminalFontSizeSp = snap.preferences.terminalFontSizeSp,
-                    biometricEnabled = snap.preferences.biometricEnabled,
-                    autoLockTimeoutSeconds = snap.preferences.autoLockTimeoutSeconds,
-                    hasPrimaryLockPassword = snap.hasPrimaryLockPassword,
-                    hasDuressPassword = snap.hasDuressPassword,
-                    workspaceLocked = snap.hasPrimaryLockPassword,
-                )
-            }
+            reloadFromStorage(initialLoad = true)
         }
         viewModelScope.launch(ioDispatcher) {
             val ver = coreBridge.loadCoreVersion()
             _state.update { it.copy(coreVersion = ver) }
+        }
+    }
+
+    private suspend fun reloadFromStorage(initialLoad: Boolean = false) {
+        val snap = storage.loadSnapshot()
+        _state.update { cur ->
+            cur.copy(
+                vaultLoaded = true,
+                hosts = snap.hosts,
+                knownHostPins = snap.knownHostPins,
+                keys = snap.keys,
+                passwords = snap.passwords,
+                snippets = snap.snippets,
+                forwards = snap.forwards,
+                terminalTheme = snap.preferences.terminalTheme,
+                terminalFontSizeSp = snap.preferences.terminalFontSizeSp,
+                biometricEnabled = snap.preferences.biometricEnabled,
+                autoLockTimeoutSeconds = snap.preferences.autoLockTimeoutSeconds,
+                sftpShowHiddenFiles = snap.preferences.sftpShowHiddenFiles,
+                hasPrimaryLockPassword = snap.hasPrimaryLockPassword,
+                hasDuressPassword = snap.hasDuressPassword,
+                cloudAccount = snap.cloudAccount,
+                hasSavedCloudMasterPassword = snap.hasSavedCloudMasterPassword,
+                workspaceLocked = if (initialLoad) snap.hasPrimaryLockPassword else cur.workspaceLocked,
+            )
         }
     }
 
@@ -251,7 +319,7 @@ class OrbitViewModel(
         viewModelScope.launch { storage.deleteHostPin(trustKey) }
     }
 
-    // ---- Connection & Async TOFU Orchestration ----
+    // ---- Connection & Async TOFU Orchestration (Saved Hosts & Ephemeral Team Shared Hosts) ----
 
     fun beginConnectHost(host: HostProfile, openSftp: Boolean) {
         val jump = host.jumpHostId?.let { jId ->
@@ -260,6 +328,19 @@ class OrbitViewModel(
         _state.update {
             it.copy(
                 pendingConnect = PendingConnectRequest(host, openSftp, jump),
+                pendingTeamConnect = null,
+                connectBusy = false,
+                connectError = null,
+            )
+        }
+    }
+
+    fun beginConnectTeamHost(teamHost: TeamSharedHost, openSftp: Boolean) {
+        if (!teamHost.canConnectSsh) return
+        _state.update {
+            it.copy(
+                pendingTeamConnect = PendingTeamConnectRequest(teamHost, openSftp),
+                pendingConnect = null,
                 connectBusy = false,
                 connectError = null,
             )
@@ -268,7 +349,57 @@ class OrbitViewModel(
 
     fun dismissConnectDialog() {
         if (_state.value.connectBusy) return
-        _state.update { it.copy(pendingConnect = null, connectError = null) }
+        _state.update {
+            it.copy(
+                pendingConnect = null,
+                pendingTeamConnect = null,
+                connectError = null,
+            )
+        }
+    }
+
+    private fun buildInteractiveTofuApproval(): HostKeyApproval = object : HostKeyApproval {
+        override suspend fun verify(
+            host: String,
+            port: Int,
+            algorithm: String,
+            fingerprintSha256: String,
+        ): HostKeyDecision {
+            val trustKey = HostPolicy.canonicalTrustKey(host, port)
+            return when (checkHostKey(trustKey, fingerprintSha256)) {
+                HostKeyTrustOutcome.MATCHED_PIN -> HostKeyDecision.ACCEPT
+                HostKeyTrustOutcome.KEY_CHANGED_BLOCKED -> {
+                    val pinned = _state.value.knownHostPins[trustKey]?.fingerprintSha256.orEmpty()
+                    _state.update {
+                        it.copy(
+                            keyChangedAlert = KeyChangedAlertState(
+                                host = host,
+                                port = port,
+                                pinnedFingerprint = pinned,
+                                actualFingerprint = fingerprintSha256,
+                            ),
+                        )
+                    }
+                    HostKeyDecision.CHANGED
+                }
+                HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION -> {
+                    val deferred = CompletableDeferred<HostKeyDecision>()
+                    _state.update {
+                        it.copy(
+                            tofuPrompt = PendingTofuState(
+                                host = host,
+                                port = port,
+                                trustKey = trustKey,
+                                algorithm = algorithm,
+                                fingerprintSha256 = fingerprintSha256,
+                                decision = deferred,
+                            ),
+                        )
+                    }
+                    deferred.await()
+                }
+            }
+        }
     }
 
     fun submitConnect(
@@ -292,54 +423,10 @@ class OrbitViewModel(
                     jumpCred = resolveCredentialForHost(req.jumpHost, jumpChars)
                 }
 
-                val approval = object : HostKeyApproval {
-                    override suspend fun verify(
-                        host: String,
-                        port: Int,
-                        algorithm: String,
-                        fingerprintSha256: String,
-                    ): HostKeyDecision {
-                        val trustKey = HostPolicy.canonicalTrustKey(host, port)
-                        return when (checkHostKey(trustKey, fingerprintSha256)) {
-                            HostKeyTrustOutcome.MATCHED_PIN -> HostKeyDecision.ACCEPT
-                            HostKeyTrustOutcome.KEY_CHANGED_BLOCKED -> {
-                                val pinned = _state.value.knownHostPins[trustKey]?.fingerprintSha256.orEmpty()
-                                _state.update {
-                                    it.copy(
-                                        keyChangedAlert = KeyChangedAlertState(
-                                            host = host,
-                                            port = port,
-                                            pinnedFingerprint = pinned,
-                                            actualFingerprint = fingerprintSha256,
-                                        ),
-                                    )
-                                }
-                                HostKeyDecision.CHANGED
-                            }
-                            HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION -> {
-                                val deferred = CompletableDeferred<HostKeyDecision>()
-                                _state.update {
-                                    it.copy(
-                                        tofuPrompt = PendingTofuState(
-                                            host = host,
-                                            port = port,
-                                            trustKey = trustKey,
-                                            algorithm = algorithm,
-                                            fingerprintSha256 = fingerprintSha256,
-                                            decision = deferred,
-                                        ),
-                                    )
-                                }
-                                deferred.await()
-                            }
-                        }
-                    }
-                }
-
                 val live = sessionRepo.connectAndOpenSession(
                     host = req.host,
                     credential = mainCred,
-                    approval = approval,
+                    approval = buildInteractiveTofuApproval(),
                     theme = _state.value.terminalTheme,
                     jumpHost = req.jumpHost,
                     jumpCredential = jumpCred,
@@ -369,6 +456,63 @@ class OrbitViewModel(
                 jumpChars.fill('\u0000')
                 mainCred?.close()
                 jumpCred?.close()
+            }
+        }
+    }
+
+    fun submitTeamConnect(
+        accountPasswordInput: String,
+        errorMessages: CloudErrorMessages,
+        fallbackErrorMessage: String,
+    ) {
+        val req = _state.value.pendingTeamConnect ?: return
+        if (_state.value.connectBusy) return
+        _state.update { it.copy(connectBusy = true, connectError = null) }
+        val pwChars = accountPasswordInput.toCharArray()
+
+        viewModelScope.launch {
+            var ephemeralCred: SshCredential? = null
+            try {
+                val (resolvedUser, cred) = cloudEngine.openEphemeralTeamCredential(
+                    teamId = req.teamHost.teamId,
+                    hostId = req.teamHost.hostId,
+                    accountPasswordChars = pwChars,
+                )
+                ephemeralCred = cred
+                val ephemeralProfile = HostProfile(
+                    id = "team-${req.teamHost.teamId}-${req.teamHost.hostId}",
+                    name = req.teamHost.name,
+                    hostname = req.teamHost.hostname,
+                    port = req.teamHost.port,
+                    username = resolvedUser,
+                )
+                val live = sessionRepo.connectAndOpenSession(
+                    host = ephemeralProfile,
+                    credential = cred,
+                    approval = buildInteractiveTofuApproval(),
+                    theme = _state.value.terminalTheme,
+                )
+                _state.update {
+                    it.copy(
+                        connectBusy = false,
+                        pendingTeamConnect = null,
+                        connectError = null,
+                        activeSessionId = live.id,
+                        activeSessionSftpMode = req.openSftp,
+                        currentTab = MainTab.SESSIONS,
+                    )
+                }
+            } catch (err: Throwable) {
+                val mapped = mapCloudError(err, errorMessages) ?: err.message?.takeIf(String::isNotBlank) ?: fallbackErrorMessage
+                _state.update {
+                    it.copy(
+                        connectBusy = false,
+                        connectError = mapped,
+                    )
+                }
+            } finally {
+                pwChars.fill('\u0000')
+                ephemeralCred?.close()
             }
         }
     }
@@ -410,7 +554,204 @@ class OrbitViewModel(
         _state.update { it.copy(keyChangedAlert = null) }
     }
 
-    // ---- Sessions & SFTP ----
+    // ---- Orbit Cloud E2EE Sync & Team Shared Vaults ----
+
+    fun signInOrbitCloud(
+        email: String,
+        accountPassword: String,
+        signedInToast: String,
+        errors: CloudErrorMessages,
+    ) {
+        if (_state.value.cloudBusy) return
+        val pwChars = accountPassword.toCharArray()
+        _state.update { it.copy(cloudBusy = true) }
+        viewModelScope.launch {
+            try {
+                when (val res = cloudEngine.signIn(email, pwChars)) {
+                    is OrbitCloudSyncEngine.SignInResult.MfaRequired -> {
+                        _state.update {
+                            it.copy(
+                                cloudBusy = false,
+                                cloudMfaChallenge = PendingCloudMfaState(
+                                    email = res.email,
+                                    challenge = res.challenge,
+                                    methods = res.methods,
+                                ),
+                            )
+                        }
+                    }
+                    is OrbitCloudSyncEngine.SignInResult.SignedIn -> {
+                        _state.update {
+                            it.copy(
+                                cloudBusy = false,
+                                cloudAccount = res.account,
+                                cloudMfaChallenge = null,
+                                bannerMessage = signedInToast,
+                            )
+                        }
+                    }
+                }
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        bannerMessage = mapCloudError(err, errors) ?: err.message,
+                    )
+                }
+            } finally {
+                pwChars.fill('\u0000')
+            }
+        }
+    }
+
+    fun verifyOrbitCloudMfa(
+        code: String,
+        useYubiOtp: Boolean,
+        signedInToast: String,
+        errors: CloudErrorMessages,
+    ) {
+        val mfa = _state.value.cloudMfaChallenge ?: return
+        if (_state.value.cloudBusy) return
+        _state.update { it.copy(cloudBusy = true) }
+        viewModelScope.launch {
+            try {
+                val account = cloudEngine.verifyMfa(
+                    challenge = mfa.challenge,
+                    code = code,
+                    useYubiOtp = useYubiOtp,
+                )
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        cloudAccount = account,
+                        cloudMfaChallenge = null,
+                        bannerMessage = signedInToast,
+                    )
+                }
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        bannerMessage = mapCloudError(err, errors) ?: err.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissCloudMfa() {
+        if (_state.value.cloudBusy) return
+        _state.update { it.copy(cloudMfaChallenge = null) }
+    }
+
+    fun signOutOrbitCloud(signedOutToast: String) {
+        if (_state.value.cloudBusy) return
+        _state.update { it.copy(cloudBusy = true) }
+        viewModelScope.launch {
+            runCatching { cloudEngine.signOut() }
+            _state.update {
+                it.copy(
+                    cloudBusy = false,
+                    cloudAccount = null,
+                    hasSavedCloudMasterPassword = false,
+                    cloudMfaChallenge = null,
+                    teams = emptyList(),
+                    teamSharedHosts = emptyList(),
+                    bannerMessage = signedOutToast,
+                )
+            }
+        }
+    }
+
+    fun syncOrbitCloudNow(
+        masterPasswordInput: String?,
+        rememberMasterPassword: Boolean,
+        doneMessageFmt: (Int, Int) -> String,
+        errors: CloudErrorMessages,
+    ) {
+        if (_state.value.cloudBusy) return
+        val masterChars = masterPasswordInput?.takeIf { it.isNotEmpty() }?.toCharArray()
+        _state.update { it.copy(cloudBusy = true) }
+        viewModelScope.launch {
+            try {
+                val summary = cloudEngine.syncPersonalVault(
+                    masterPasswordChars = masterChars,
+                    rememberMasterPassword = rememberMasterPassword,
+                )
+                reloadFromStorage()
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        bannerMessage = doneMessageFmt(summary.hostCount, summary.keyCount),
+                    )
+                }
+            } catch (err: Throwable) {
+                reloadFromStorage()
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        bannerMessage = mapCloudError(err, errors) ?: err.message,
+                    )
+                }
+            } finally {
+                masterChars?.fill('\u0000')
+            }
+        }
+    }
+
+    fun unlockOrbitTeams(
+        accountPasswordInput: String,
+        loadedFmt: (Int, Int) -> String,
+        emptyTeamsToast: String,
+        errors: CloudErrorMessages,
+    ) {
+        if (_state.value.cloudBusy) return
+        val pwChars = accountPasswordInput.toCharArray()
+        _state.update { it.copy(cloudBusy = true) }
+        viewModelScope.launch {
+            try {
+                val summary = cloudEngine.unlockAndLoadTeams(pwChars)
+                val toast = if (summary.teams.isEmpty()) {
+                    emptyTeamsToast
+                } else {
+                    loadedFmt(summary.teams.size, summary.sharedHosts.size)
+                }
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        teams = summary.teams,
+                        teamSharedHosts = summary.sharedHosts,
+                        bannerMessage = toast,
+                    )
+                }
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        cloudBusy = false,
+                        bannerMessage = mapCloudError(err, errors) ?: err.message,
+                    )
+                }
+            } finally {
+                pwChars.fill('\u0000')
+            }
+        }
+    }
+
+    private fun mapCloudError(err: Throwable, msgs: CloudErrorMessages): String? {
+        val oce = err as? OrbitCloudException ?: return null
+        return when (oce.code) {
+            OrbitCloudErrorCode.INVALID_CREDENTIALS -> msgs.invalidCredentials
+            OrbitCloudErrorCode.MFA_INVALID -> msgs.invalidMfa
+            OrbitCloudErrorCode.SESSION_EXPIRED -> msgs.sessionExpired
+            OrbitCloudErrorCode.SYNC_NOT_ENABLED -> msgs.syncNotEnabled
+            OrbitCloudErrorCode.DECRYPT_FAILED -> msgs.badMasterPassword
+            OrbitCloudErrorCode.CONFLICT_PRECONDITION -> msgs.conflict
+            OrbitCloudErrorCode.RATE_LIMITED -> msgs.rateLimited
+            OrbitCloudErrorCode.NETWORK_OR_SERVER -> oce.message
+        }
+    }
+
+    // ---- Sessions & Termius-Grade SFTP ----
 
     fun setActiveSession(sessionId: String?, sftpMode: Boolean = false) = _state.update {
         it.copy(
@@ -430,6 +771,11 @@ class OrbitViewModel(
 
     fun toggleSftpMode() = _state.update { it.copy(activeSessionSftpMode = !it.activeSessionSftpMode) }
 
+    fun toggleSftpShowHiddenFiles() {
+        _state.update { it.copy(sftpShowHiddenFiles = !it.sftpShowHiddenFiles) }
+        persistCurrentPrefs()
+    }
+
     fun sendSnippetToActiveSession(snippet: SnippetItem, noSessionMessage: String) {
         val targetId = _state.value.activeSessionId ?: sessions.value.firstOrNull()?.id
         if (targetId == null) {
@@ -446,6 +792,26 @@ class OrbitViewModel(
         sessionRepo.saveSftpTextAtomic(sessionId, path, content)
     suspend fun createSftpDir(sessionId: String, parentPath: String, name: String) =
         sessionRepo.createSftpDir(sessionId, parentPath, name)
+    suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String) =
+        sessionRepo.renameSftpEntry(sessionId, oldPath, newName)
+    suspend fun chmodSftpEntry(sessionId: String, path: String, octalMode: Int) =
+        sessionRepo.chmodSftpEntry(sessionId, path, octalMode)
+    suspend fun deleteSftpEntry(sessionId: String, path: String) =
+        sessionRepo.deleteSftpEntry(sessionId, path)
+    suspend fun uploadSftpStream(
+        sessionId: String,
+        remoteDirPath: String,
+        fileName: String,
+        totalBytes: Long,
+        openInput: () -> InputStream?,
+    ) = sessionRepo.uploadSftpStream(sessionId, remoteDirPath, fileName, totalBytes, openInput)
+    suspend fun downloadSftpStream(
+        sessionId: String,
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+    ) = sessionRepo.downloadSftpStream(sessionId, remoteFilePath, fileName, openOutput)
+    fun cancelSftpTransfer(sessionId: String) = sessionRepo.cancelSftpTransfer(sessionId)
 
     // ---- Vault: Keys, Passwords, Snippets, Local Port Forwarding ----
 
@@ -711,10 +1077,13 @@ class OrbitViewModel(
             if (missingPasswordMessage != null) postBanner(missingPasswordMessage)
             return
         }
+        cloudEngine.clearUnlockedTeams()
         _state.update {
             it.copy(
                 workspaceLocked = true,
                 pendingConnect = null,
+                pendingTeamConnect = null,
+                teamSharedHosts = emptyList(),
                 connectError = null,
             )
         }
@@ -746,6 +1115,7 @@ class OrbitViewModel(
 
     fun enterDuressWorkspace() {
         sessionRepo.disconnectAll()
+        cloudEngine.clearUnlockedTeams()
         _state.update {
             it.copy(
                 workspaceLocked = false,
@@ -753,6 +1123,8 @@ class OrbitViewModel(
                 activeSessionId = null,
                 activeSessionSftpMode = false,
                 pendingConnect = null,
+                pendingTeamConnect = null,
+                teamSharedHosts = emptyList(),
                 tofuPrompt = null,
                 keyChangedAlert = null,
                 currentTab = MainTab.HOSTS,
@@ -767,6 +1139,7 @@ class OrbitViewModel(
             terminalFontSizeSp = s.terminalFontSizeSp,
             biometricEnabled = s.biometricEnabled,
             autoLockTimeoutSeconds = s.autoLockTimeoutSeconds,
+            sftpShowHiddenFiles = s.sftpShowHiddenFiles,
         )
         viewModelScope.launch { storage.savePreferences(prefs) }
     }

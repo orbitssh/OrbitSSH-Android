@@ -1,15 +1,32 @@
+pub mod cloud_crypto;
+pub mod cloud_sync_payload;
 pub mod host_key;
 pub mod keygen;
 pub mod sftp;
 pub mod ssh;
 
+pub use cloud_crypto::{
+    compute_orbit_master_key_verification, create_orbit_team_identity,
+    decrypt_orbit_personal_payload, decrypt_orbit_team_host_secret, decrypt_orbit_team_hosts,
+    derive_orbit_auth_key, encrypt_orbit_personal_payload, verify_orbit_team_identity,
+    DecryptedTeamHostSecret, DecryptedTeamHostSummary, EncryptedPersonalBlob,
+    GeneratedTeamIdentity,
+};
+pub use cloud_sync_payload::{
+    merge_and_build_orbit_sync_payload, parse_orbit_sync_payload, CloudSyncForward, CloudSyncHost,
+    CloudSyncKey, CloudSyncPassword, CloudSyncPin, CloudSyncSnippet, LocalVaultSyncInput,
+    MergedCloudVaultOutput, ParsedCloudVault,
+};
 pub use host_key::{
     format_sha256_fingerprint, HostKeyDecision, HostKeyInfo, HostKeyVerifierCallback,
 };
 pub use keygen::{
     generate_ed25519_key, inspect_private_key, GeneratedSshKey, ImportedSshKeyInfo,
 };
-pub use sftp::{is_safe_filename, validate_remote_path, OrbitSftpSession, SftpEntryInfo};
+pub use sftp::{
+    is_safe_filename, validate_remote_path, OrbitSftpDownload, OrbitSftpSession, OrbitSftpUpload,
+    SftpEntryInfo,
+};
 pub use ssh::{
     OrbitPortForward, OrbitSshClient, OrbitSshSession, SshAuthMethod, SshConnectConfig,
     TerminalOutputListener,

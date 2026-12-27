@@ -1,5 +1,7 @@
 package com.orbitssh.core.model
 
+import java.util.Locale
+
 enum class HostGroup(val id: String) {
     ALL("all"),
     PRODUCTION("prod"),
@@ -7,7 +9,15 @@ enum class HostGroup(val id: String) {
     DATABASE("db");
 
     companion object {
-        fun fromId(id: String): HostGroup = entries.firstOrNull { it.id == id } ?: PRODUCTION
+        fun fromId(id: String): HostGroup {
+            val clean = id.trim().lowercase(Locale.US)
+            return when {
+                clean == "all" -> ALL
+                clean == "edge" || clean.contains("edge") -> EDGE
+                clean == "db" || clean.contains("database") || clean.contains("db") -> DATABASE
+                else -> PRODUCTION
+            }
+        }
     }
 }
 
@@ -52,15 +62,19 @@ data class HostProfile(
     val authKeyId: String? = null,
     val authPasswordId: String? = null,
     val jumpHostId: String? = null,
+    val customGroupRaw: String? = null,
 ) {
     val trustKey: String
         get() = HostPolicy.canonicalTrustKey(hostname, port)
+
+    val effectiveGroupRaw: String
+        get() = customGroupRaw?.takeIf { it.isNotBlank() } ?: group.id
 }
 
 /**
  * Public/metadata view of an SSH key in UI state.
  * Raw private key bytes NEVER reside in this model; they are encrypted in `:core:storage`
- * and decrypted into a zeroizable [ByteArray] only during authentication.
+ * and decrypted into a zeroizable [ByteArray] only during authentication or E2EE cloud sync.
  */
 data class KeychainKey(
     val id: String,
@@ -113,6 +127,7 @@ data class AppPreferences(
     val terminalFontSizeSp: Int = 13,
     val biometricEnabled: Boolean = false,
     val autoLockTimeoutSeconds: Int = 60,
+    val sftpShowHiddenFiles: Boolean = false,
 )
 
 data class RemoteFileEntry(
@@ -121,12 +136,104 @@ data class RemoteFileEntry(
     val isDir: Boolean,
     val sizeBytes: Long,
     val permissions: Int,
+    val modifiedEpochSec: Long? = null,
 ) {
+    val isHidden: Boolean
+        get() = name.startsWith(".")
+
     val formattedSize: String
-        get() = when {
-            isDir -> "-"
-            sizeBytes < 1024 -> "$sizeBytes B"
-            sizeBytes < 1024 * 1024 -> "${sizeBytes / 1024} KB"
-            else -> String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
+        get() = formatByteCount(sizeBytes, isDir)
+
+    val octalMode: String
+        get() = String.format(Locale.US, "%04o", permissions and 0xFFF)
+
+    val symbolicPermissions: String
+        get() {
+            val m = permissions and 0x1FF
+            if (m == 0) return if (isDir) "drwxr-xr-x" else "-rw-r--r--"
+            val chars = CharArray(10)
+            chars[0] = if (isDir) 'd' else '-'
+            chars[1] = if ((m and 0x100) != 0) 'r' else '-'
+            chars[2] = if ((m and 0x080) != 0) 'w' else '-'
+            chars[3] = if ((m and 0x040) != 0) 'x' else '-'
+            chars[4] = if ((m and 0x020) != 0) 'r' else '-'
+            chars[5] = if ((m and 0x010) != 0) 'w' else '-'
+            chars[6] = if ((m and 0x008) != 0) 'x' else '-'
+            chars[7] = if ((m and 0x004) != 0) 'r' else '-'
+            chars[8] = if ((m and 0x002) != 0) 'w' else '-'
+            chars[9] = if ((m and 0x001) != 0) 'x' else '-'
+            return String(chars)
         }
+
+    companion object {
+        fun formatByteCount(bytes: Long, isDir: Boolean = false): String = when {
+            isDir -> "-"
+            bytes < 1024 -> "$bytes B"
+            bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+            else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        }
+    }
+}
+
+enum class SftpTransferDirection {
+    UPLOAD,
+    DOWNLOAD,
+}
+
+data class SftpTransferProgress(
+    val direction: SftpTransferDirection,
+    val fileName: String,
+    val transferredBytes: Long,
+    val totalBytes: Long,
+) {
+    val fraction: Float?
+        get() = if (totalBytes > 0L) {
+            (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else {
+            null
+        }
+
+    val summaryText: String
+        get() = if (totalBytes > 0L) {
+            "${RemoteFileEntry.formatByteCount(transferredBytes)} / ${RemoteFileEntry.formatByteCount(totalBytes)}"
+        } else {
+            RemoteFileEntry.formatByteCount(transferredBytes)
+        }
+}
+
+/**
+ * Orbit Cloud E2EE account metadata (strictly non-commercial: zero pricing/upgrade fields).
+ */
+data class OrbitCloudAccountState(
+    val userId: String,
+    val email: String,
+    val syncAllowed: Boolean,
+    val deviceId: String,
+    val lastSyncedAtEpochMs: Long? = null,
+    val lastSyncedEtag: String? = null,
+    val lastSyncedVersion: Int? = null,
+)
+
+data class OrbitTeamSummary(
+    val id: String,
+    val name: String,
+    val role: String,
+)
+
+data class TeamSharedHost(
+    val teamId: String,
+    val teamName: String,
+    val role: String,
+    val hostId: String,
+    val name: String,
+    val hostname: String,
+    val port: Int = 22,
+    val username: String,
+    val hasCredential: Boolean,
+) {
+    val canConnectSsh: Boolean
+        get() = role != "viewer" && hasCredential
+
+    val trustKey: String
+        get() = HostPolicy.canonicalTrustKey(hostname, port)
 }

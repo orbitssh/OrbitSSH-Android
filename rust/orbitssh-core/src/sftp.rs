@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
+use russh_sftp::client::fs::File;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::OrbitCoreError;
 
 const MAX_PATH_LEN: usize = 4096;
+const MAX_RECURSIVE_DELETE_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SftpEntryInfo {
@@ -16,6 +19,7 @@ pub struct SftpEntryInfo {
     pub is_dir: bool,
     pub size: u64,
     pub permissions: u32,
+    pub modified_epoch_sec: Option<u64>,
 }
 
 #[uniffi::export]
@@ -80,6 +84,231 @@ fn join_child_path(parent: &str, name: &str) -> String {
     }
 }
 
+fn validate_non_root_target(path: &str) -> Result<String, OrbitCoreError> {
+    if !validate_remote_path(path) {
+        return Err(OrbitCoreError::InvalidInput {
+            detail: "Invalid remote path".to_string(),
+        });
+    }
+    let normalized = path.trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(OrbitCoreError::InvalidInput {
+            detail: "Operation cannot target root '/'".to_string(),
+        });
+    }
+    let leaf = match normalized.rsplit_once('/') {
+        Some((_, n)) => n,
+        None => normalized,
+    };
+    if !is_safe_filename(leaf) {
+        return Err(OrbitCoreError::InvalidInput {
+            detail: "Unsafe target filename".to_string(),
+        });
+    }
+    Ok(normalized.to_string())
+}
+
+async fn finalize_atomic_replacement(
+    session: &SftpSession,
+    temp_path: String,
+    target_path: String,
+    had_existing_target: bool,
+    existing_perms: Option<u32>,
+) -> Result<(), OrbitCoreError> {
+    if let Some(perms) = existing_perms {
+        let _ = session
+            .set_metadata(
+                temp_path.clone(),
+                FileAttributes {
+                    permissions: Some(perms),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    // Primary path: atomic POSIX rename (`posix-rename@openssh.com` v1)
+    match session
+        .posix_rename(temp_path.clone(), target_path.clone())
+        .await
+    {
+        Ok(true) => return Ok(()),
+        Ok(false) => {
+            // Server does not advertise `posix-rename@openssh.com`; fall back below.
+        }
+        Err(e) => {
+            let _ = session.remove_file(temp_path).await;
+            return Err(OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            });
+        }
+    }
+
+    // Fallback for legacy SFTP v3 servers without `posix-rename@openssh.com`
+    if session
+        .rename(temp_path.clone(), target_path.clone())
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+
+    if had_existing_target {
+        let backup_path = sibling_hidden_path(&target_path, "bak")?;
+        if let Err(e) = session
+            .rename(target_path.clone(), backup_path.clone())
+            .await
+        {
+            let _ = session.remove_file(temp_path).await;
+            return Err(OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            });
+        }
+        match session.rename(temp_path.clone(), target_path.clone()).await {
+            Ok(()) => {
+                let _ = session.remove_file(backup_path).await;
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = session.rename(backup_path, target_path).await;
+                let _ = session.remove_file(temp_path).await;
+                return Err(OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+
+    let _ = session.remove_file(temp_path).await;
+    Err(OrbitCoreError::Sftp {
+        detail: "Failed to replace remote target file".to_string(),
+    })
+}
+
+struct UploadState {
+    file: Option<File>,
+    bytes_written: u64,
+    finished: bool,
+}
+
+#[derive(uniffi::Object)]
+pub struct OrbitSftpUpload {
+    session: Arc<SftpSession>,
+    target_path: String,
+    temp_path: String,
+    had_existing_target: bool,
+    existing_perms: Option<u32>,
+    state: Mutex<UploadState>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl OrbitSftpUpload {
+    pub async fn write_chunk(&self, chunk: Vec<u8>) -> Result<u64, OrbitCoreError> {
+        let mut guard = self.state.lock().await;
+        if guard.finished {
+            return Err(OrbitCoreError::Closed);
+        }
+        let Some(file) = guard.file.as_mut() else {
+            return Err(OrbitCoreError::Closed);
+        };
+        if !chunk.is_empty() {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                })?;
+            guard.bytes_written = guard.bytes_written.saturating_add(chunk.len() as u64);
+        }
+        Ok(guard.bytes_written)
+    }
+
+    pub async fn finish(&self) -> Result<(), OrbitCoreError> {
+        let mut file = {
+            let mut guard = self.state.lock().await;
+            if guard.finished {
+                return Err(OrbitCoreError::Closed);
+            }
+            guard.finished = true;
+            guard.file.take().ok_or(OrbitCoreError::Closed)?
+        };
+
+        let flush_res = async {
+            file.flush().await?;
+            file.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+
+        if let Err(e) = flush_res {
+            let _ = self.session.remove_file(self.temp_path.clone()).await;
+            return Err(OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            });
+        }
+
+        finalize_atomic_replacement(
+            &self.session,
+            self.temp_path.clone(),
+            self.target_path.clone(),
+            self.had_existing_target,
+            self.existing_perms,
+        )
+        .await
+    }
+
+    pub async fn abort(&self) -> Result<(), OrbitCoreError> {
+        let file_opt = {
+            let mut guard = self.state.lock().await;
+            if guard.finished {
+                return Ok(());
+            }
+            guard.finished = true;
+            guard.file.take()
+        };
+        if let Some(mut file) = file_opt {
+            let _ = file.shutdown().await;
+        }
+        let _ = self.session.remove_file(self.temp_path.clone()).await;
+        Ok(())
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct OrbitSftpDownload {
+    total_bytes: u64,
+    file: Mutex<Option<File>>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl OrbitSftpDownload {
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub async fn read_chunk(&self, max_bytes: u32) -> Result<Vec<u8>, OrbitCoreError> {
+        let mut guard = self.file.lock().await;
+        let Some(file) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let cap = (max_bytes as usize).clamp(4096, 256 * 1024);
+        let mut buf = vec![0u8; cap];
+        let n = file.read(&mut buf).await.map_err(|e| OrbitCoreError::Sftp {
+            detail: e.to_string(),
+        })?;
+        buf.truncate(n);
+        if n == 0 {
+            *guard = None;
+        }
+        Ok(buf)
+    }
+
+    pub async fn close_stream(&self) -> Result<(), OrbitCoreError> {
+        let mut guard = self.file.lock().await;
+        *guard = None;
+        Ok(())
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct OrbitSftpSession {
     session: Arc<SftpSession>,
@@ -89,6 +318,57 @@ impl OrbitSftpSession {
     pub(crate) fn new(session: SftpSession) -> Self {
         Self {
             session: Arc::new(session),
+        }
+    }
+
+    async fn remove_tree_bounded(&self, path: String, depth: usize) -> Result<(), OrbitCoreError> {
+        if depth > MAX_RECURSIVE_DELETE_DEPTH {
+            return Err(OrbitCoreError::InvalidInput {
+                detail: "Directory nesting exceeds safe recursive delete limit".to_string(),
+            });
+        }
+        let target = validate_non_root_target(&path)?;
+        let meta = self
+            .session
+            .symlink_metadata(target.clone())
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })?;
+        if meta.is_dir() && !meta.is_symlink() {
+            let children = self
+                .session
+                .read_dir(target.clone())
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                })?;
+            for entry in children {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                if !is_safe_filename(&name) {
+                    return Err(OrbitCoreError::InvalidInput {
+                        detail: "Directory contains unsafe child entry name".to_string(),
+                    });
+                }
+                let child_path = join_child_path(&target, &name);
+                Box::pin(self.remove_tree_bounded(child_path, depth + 1)).await?;
+            }
+            self.session
+                .remove_dir(target)
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                })
+        } else {
+            self.session
+                .remove_file(target)
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                })
         }
     }
 }
@@ -118,16 +398,51 @@ impl OrbitSftpSession {
             let is_dir = meta.is_dir();
             let size = meta.size.unwrap_or(0);
             let permissions = meta.permissions.unwrap_or(0);
+            let modified_epoch_sec = meta.mtime.map(u64::from);
             result.push(SftpEntryInfo {
                 path: join_child_path(&path, &name),
                 name,
                 is_dir,
                 size,
                 permissions,
+                modified_epoch_sec,
             });
         }
         result.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok(result)
+    }
+
+    pub async fn stat_entry(&self, path: String) -> Result<SftpEntryInfo, OrbitCoreError> {
+        if !validate_remote_path(&path) {
+            return Err(OrbitCoreError::InvalidInput {
+                detail: "Invalid path".to_string(),
+            });
+        }
+        let meta = self
+            .session
+            .metadata(path.clone())
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })?;
+        let trimmed = path.trim_end_matches('/');
+        let name = if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed
+                .rsplit_once('/')
+                .map(|(_, n)| n)
+                .unwrap_or(trimmed)
+                .to_string()
+        };
+        Ok(SftpEntryInfo {
+            name,
+            path,
+            is_dir: meta.is_dir(),
+            size: meta.size.unwrap_or(0),
+            permissions: meta.permissions.unwrap_or(0),
+            modified_epoch_sec: meta.mtime.map(u64::from),
+        })
     }
 
     pub async fn read_file_text(
@@ -180,8 +495,21 @@ impl OrbitSftpSession {
         path: String,
         content: Vec<u8>,
     ) -> Result<(), OrbitCoreError> {
-        let temp_path = atomic_temp_path(&path)?;
-        let existing_meta = self.session.metadata(path.clone()).await.ok();
+        let upload = self.begin_upload_atomic(path).await?;
+        if let Err(e) = upload.write_chunk(content).await {
+            let _ = upload.abort().await;
+            return Err(e);
+        }
+        upload.finish().await
+    }
+
+    /// Opens a streaming atomic upload handle writing into a sibling `.partial` file until `finish()`.
+    pub async fn begin_upload_atomic(
+        &self,
+        remote_path: String,
+    ) -> Result<Arc<OrbitSftpUpload>, OrbitCoreError> {
+        let temp_path = atomic_temp_path(&remote_path)?;
+        let existing_meta = self.session.metadata(remote_path.clone()).await.ok();
         let existing_perms = existing_meta
             .as_ref()
             .and_then(|m| m.permissions)
@@ -192,7 +520,7 @@ impl OrbitSftpSession {
             ..Default::default()
         };
 
-        let mut file = self
+        let file = self
             .session
             .open_with_flags_and_attributes(
                 temp_path.clone(),
@@ -204,103 +532,101 @@ impl OrbitSftpSession {
                 detail: e.to_string(),
             })?;
 
-        let write_res = async {
-            file.write_all(&content).await?;
-            file.flush().await?;
-            file.shutdown().await?;
-            Ok::<(), std::io::Error>(())
-        }
-        .await;
+        Ok(Arc::new(OrbitSftpUpload {
+            session: self.session.clone(),
+            target_path: remote_path,
+            temp_path,
+            had_existing_target: existing_meta.is_some(),
+            existing_perms,
+            state: Mutex::new(UploadState {
+                file: Some(file),
+                bytes_written: 0,
+                finished: false,
+            }),
+        }))
+    }
 
-        if let Err(e) = write_res {
-            let _ = self.session.remove_file(temp_path).await;
-            return Err(OrbitCoreError::Sftp {
+    /// Opens a streaming download handle for `remote_path` with upfront `total_bytes`.
+    pub async fn begin_download(
+        &self,
+        remote_path: String,
+    ) -> Result<Arc<OrbitSftpDownload>, OrbitCoreError> {
+        let target = validate_non_root_target(&remote_path)?;
+        let meta = self
+            .session
+            .metadata(target.clone())
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
                 detail: e.to_string(),
+            })?;
+        if meta.is_dir() {
+            return Err(OrbitCoreError::InvalidInput {
+                detail: "Cannot download a directory as a single file".to_string(),
             });
         }
-
-        if let Some(perms) = existing_perms {
-            let _ = self
-                .session
-                .set_metadata(
-                    temp_path.clone(),
-                    FileAttributes {
-                        permissions: Some(perms),
-                        ..Default::default()
-                    },
-                )
-                .await;
-        }
-
-        // Primary path: atomic POSIX rename (`posix-rename@openssh.com` v1)
-        match self
+        let file = self
             .session
-            .posix_rename(temp_path.clone(), path.clone())
+            .open(target)
             .await
-        {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                // Server does not advertise `posix-rename@openssh.com`; fall back below.
-            }
-            Err(e) => {
-                let _ = self.session.remove_file(temp_path).await;
-                return Err(OrbitCoreError::Sftp {
-                    detail: e.to_string(),
-                });
-            }
-        }
-
-        // Fallback for legacy SFTP v3 servers without `posix-rename@openssh.com`
-        if self
-            .session
-            .rename(temp_path.clone(), path.clone())
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
-
-        if existing_meta.is_some() {
-            let backup_path = sibling_hidden_path(&path, "bak")?;
-            if let Err(e) = self
-                .session
-                .rename(path.clone(), backup_path.clone())
-                .await
-            {
-                let _ = self.session.remove_file(temp_path).await;
-                return Err(OrbitCoreError::Sftp {
-                    detail: e.to_string(),
-                });
-            }
-            match self.session.rename(temp_path.clone(), path.clone()).await {
-                Ok(()) => {
-                    let _ = self.session.remove_file(backup_path).await;
-                    return Ok(());
-                }
-                Err(e) => {
-                    let _ = self.session.rename(backup_path, path).await;
-                    let _ = self.session.remove_file(temp_path).await;
-                    return Err(OrbitCoreError::Sftp {
-                        detail: e.to_string(),
-                    });
-                }
-            }
-        }
-
-        let _ = self.session.remove_file(temp_path).await;
-        Err(OrbitCoreError::Sftp {
-            detail: "Failed to replace remote target file".to_string(),
-        })
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })?;
+        Ok(Arc::new(OrbitSftpDownload {
+            total_bytes: meta.size.unwrap_or(0),
+            file: Mutex::new(Some(file)),
+        }))
     }
 
     pub async fn mkdir(&self, path: String) -> Result<(), OrbitCoreError> {
-        if !validate_remote_path(&path) {
+        let target = validate_non_root_target(&path)?;
+        self.session
+            .create_dir(target)
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })
+    }
+
+    pub async fn rename_entry(
+        &self,
+        old_path: String,
+        new_path: String,
+    ) -> Result<(), OrbitCoreError> {
+        let src = validate_non_root_target(&old_path)?;
+        let dst = validate_non_root_target(&new_path)?;
+        if src == dst {
+            return Ok(());
+        }
+        match self.session.posix_rename(src.clone(), dst.clone()).await {
+            Ok(true) => Ok(()),
+            Ok(false) => self
+                .session
+                .rename(src, dst)
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                }),
+            Err(e) => Err(OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            }),
+        }
+    }
+
+    pub async fn chmod(&self, path: String, mode: u32) -> Result<(), OrbitCoreError> {
+        let target = validate_non_root_target(&path)?;
+        if mode > 0o7777 {
             return Err(OrbitCoreError::InvalidInput {
-                detail: "Invalid directory path".to_string(),
+                detail: "Octal permission mode must be <= 07777".to_string(),
             });
         }
         self.session
-            .create_dir(path)
+            .set_metadata(
+                target,
+                FileAttributes {
+                    permissions: Some(mode & 0o7777),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|e| OrbitCoreError::Sftp {
                 detail: e.to_string(),
@@ -308,28 +634,38 @@ impl OrbitSftpSession {
     }
 
     pub async fn remove_file(&self, path: String) -> Result<(), OrbitCoreError> {
-        if !validate_remote_path(&path) {
-            return Err(OrbitCoreError::InvalidInput {
-                detail: "Invalid file path".to_string(),
-            });
-        }
+        let target = validate_non_root_target(&path)?;
         self.session
-            .remove_file(path)
+            .remove_file(target)
             .await
             .map_err(|e| OrbitCoreError::Sftp {
                 detail: e.to_string(),
             })
+    }
+
+    pub async fn remove_dir(&self, path: String) -> Result<(), OrbitCoreError> {
+        let target = validate_non_root_target(&path)?;
+        self.session
+            .remove_dir(target)
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })
+    }
+
+    pub async fn remove_entry_recursive(&self, path: String) -> Result<(), OrbitCoreError> {
+        self.remove_tree_bounded(path, 0).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::Mutex as StdMutex;
 
     use bytes::Bytes;
     use russh_sftp::extensions;
-    use russh_sftp::protocol::{Attrs, Handle, Packet, Status, StatusCode, Version};
+    use russh_sftp::protocol::{Attrs, Data, Handle, Packet, Status, StatusCode, Version};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
@@ -367,8 +703,11 @@ mod tests {
         posix_rename_calls: usize,
     }
 
-    fn spawn_mock_sftp_server(mut stream: DuplexStream, advertise_posix_rename: bool) -> Arc<Mutex<MemFs>> {
-        let fs = Arc::new(Mutex::new(MemFs::default()));
+    fn spawn_mock_sftp_server(
+        mut stream: DuplexStream,
+        advertise_posix_rename: bool,
+    ) -> Arc<StdMutex<MemFs>> {
+        let fs = Arc::new(StdMutex::new(MemFs::default()));
         let fs_ref = fs.clone();
         tokio::spawn(async move {
             loop {
@@ -411,11 +750,33 @@ mod tests {
                             }
                             .into(),
                         },
+                        Packet::Lstat(stat) => match state.files.get(&stat.path) {
+                            Some((data, mode)) => Attrs {
+                                id: stat.id,
+                                attrs: FileAttributes {
+                                    size: Some(data.len() as u64),
+                                    permissions: Some(*mode),
+                                    ..Default::default()
+                                },
+                            }
+                            .into(),
+                            None => Status {
+                                id: stat.id,
+                                status_code: StatusCode::NoSuchFile,
+                                error_message: "not found".into(),
+                                language_tag: "en".into(),
+                            }
+                            .into(),
+                        },
                         Packet::Open(open) => {
-                            let mode = open.attrs.permissions.unwrap_or(0o600);
-                            state
-                                .files
-                                .insert(open.filename.clone(), (Vec::new(), mode));
+                            if open.pflags.contains(OpenFlags::CREATE)
+                                || open.pflags.contains(OpenFlags::TRUNCATE)
+                            {
+                                let mode = open.attrs.permissions.unwrap_or(0o100644);
+                                state.files.insert(open.filename.clone(), (Vec::new(), mode));
+                            } else if !state.files.contains_key(&open.filename) {
+                                return;
+                            }
                             let h = format!("h-{}", open.id);
                             state.handles.insert(h.as_bytes().to_vec(), open.filename);
                             Handle {
@@ -423,6 +784,27 @@ mod tests {
                                 handle: h.into(),
                             }
                             .into()
+                        }
+                        Packet::Read(r) => {
+                            let path = state.handles.get(r.handle.as_bytes()).unwrap().clone();
+                            let (data, _) = state.files.get(&path).unwrap();
+                            let off = r.offset as usize;
+                            if off >= data.len() {
+                                Status {
+                                    id: r.id,
+                                    status_code: StatusCode::Eof,
+                                    error_message: "eof".into(),
+                                    language_tag: "en".into(),
+                                }
+                                .into()
+                            } else {
+                                let end = (off + r.len as usize).min(data.len());
+                                Data {
+                                    id: r.id,
+                                    data: data[off..end].to_vec(),
+                                }
+                                .into()
+                            }
                         }
                         Packet::Write(w) => {
                             let path = state.handles.get(w.handle.as_bytes()).unwrap().clone();
@@ -454,7 +836,7 @@ mod tests {
                             if let (Some(entry), Some(p)) =
                                 (state.files.get_mut(&ss.path), ss.attrs.permissions)
                             {
-                                entry.1 = p;
+                                entry.1 = (entry.1 & !0o7777) | (p & 0o7777);
                             }
                             Status {
                                 id: ss.id,
@@ -466,7 +848,6 @@ mod tests {
                         }
                         Packet::Extended(ext) if ext.request == extensions::POSIX_RENAME => {
                             state.posix_rename_calls += 1;
-                            // Parse two SFTP strings from ext.data: oldpath, newpath
                             let d = &ext.data;
                             let l1 = u32::from_be_bytes(d[0..4].try_into().unwrap()) as usize;
                             let oldp = std::str::from_utf8(&d[4..4 + l1]).unwrap().to_string();
@@ -485,7 +866,6 @@ mod tests {
                             .into()
                         }
                         Packet::Rename(r) => {
-                            // Standard SFTP v3 behavior: FAILS when destination already exists!
                             if state.files.contains_key(&r.newpath) {
                                 Status {
                                     id: r.id,
@@ -579,5 +959,81 @@ mod tests {
         let (content, perms) = state.files.get("/etc/app.conf").unwrap();
         assert_eq!(content, b"legacy=ok\n");
         assert_eq!(perms & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn streaming_upload_abort_download_rename_chmod_and_delete_work() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let fs = spawn_mock_sftp_server(server_io, true);
+
+        let raw = SftpSession::new(client_io).await.unwrap();
+        let sftp = OrbitSftpSession::new(raw);
+
+        // 1. Aborted streaming upload leaves zero .partial files
+        let aborted = sftp
+            .begin_upload_atomic("/var/tmp/cancelled.bin".to_string())
+            .await
+            .unwrap();
+        aborted.write_chunk(vec![1, 2, 3, 4]).await.unwrap();
+        aborted.abort().await.unwrap();
+        assert!(
+            fs.lock().unwrap().files.is_empty(),
+            "aborted upload must clean up .partial temp file"
+        );
+
+        // 2. Multi-chunk streaming upload + atomic finish
+        let mut payload = Vec::with_capacity(90_000);
+        for i in 0..90_000usize {
+            payload.push((i % 251) as u8);
+        }
+        let upload = sftp
+            .begin_upload_atomic("/var/tmp/archive.tar".to_string())
+            .await
+            .unwrap();
+        let written1 = upload.write_chunk(payload[..50_000].to_vec()).await.unwrap();
+        assert_eq!(written1, 50_000);
+        let written2 = upload.write_chunk(payload[50_000..].to_vec()).await.unwrap();
+        assert_eq!(written2, 90_000);
+        upload.finish().await.unwrap();
+
+        // 3. Chmod & Rename
+        sftp.chmod("/var/tmp/archive.tar".to_string(), 0o750)
+            .await
+            .unwrap();
+        sftp.rename_entry(
+            "/var/tmp/archive.tar".to_string(),
+            "/var/tmp/release.tar".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let stat = sftp
+            .stat_entry("/var/tmp/release.tar".to_string())
+            .await
+            .unwrap();
+        assert_eq!(stat.size, 90_000);
+        assert_eq!(stat.permissions & 0o777, 0o750);
+
+        // 4. Multi-chunk streaming download
+        let dl = sftp
+            .begin_download("/var/tmp/release.tar".to_string())
+            .await
+            .unwrap();
+        assert_eq!(dl.total_bytes(), 90_000);
+        let mut received = Vec::new();
+        loop {
+            let chunk = dl.read_chunk(16_384).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, payload);
+
+        // 5. Recursive delete
+        sftp.remove_entry_recursive("/var/tmp/release.tar".to_string())
+            .await
+            .unwrap();
+        assert!(fs.lock().unwrap().files.is_empty());
     }
 }

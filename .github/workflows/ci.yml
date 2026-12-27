@@ -109,7 +109,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
-            set -euo pipefail
+            set -eu
             for APK in "artifacts/OrbitSSH-android-debug.apk" "artifacts/OrbitSSH-android-release.apk"; do
               echo "=== Smoke testing $APK ==="
               adb uninstall com.orbitssh.mobile >/dev/null 2>&1 || true

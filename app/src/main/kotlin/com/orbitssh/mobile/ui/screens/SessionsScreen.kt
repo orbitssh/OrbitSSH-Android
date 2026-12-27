@@ -1,5 +1,10 @@
 package com.orbitssh.mobile.ui.screens
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,6 +29,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -39,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orbitssh.core.model.RemoteFileEntry
+import com.orbitssh.core.model.SftpTransferDirection
 import com.orbitssh.core.terminal.OrbitTerminalSurface
 import com.orbitssh.core.terminal.TerminalBarLabels
 import com.orbitssh.mobile.R
@@ -53,7 +61,10 @@ import com.orbitssh.mobile.ui.OrbitUiState
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import java.io.InputStream
+import java.io.OutputStream
 
 @Composable
 fun SessionsScreen(
@@ -62,6 +73,7 @@ fun SessionsScreen(
     onSelectSession: (String) -> Unit,
     onCloseSession: (String) -> Unit,
     onToggleSftpMode: () -> Unit,
+    onToggleSftpHiddenFiles: () -> Unit,
     onFontSizeDelta: (Int) -> Unit,
     onOpenSnippets: () -> Unit,
     onGoHosts: () -> Unit,
@@ -69,6 +81,23 @@ fun SessionsScreen(
     onReadSftpFile: suspend (sessionId: String, path: String) -> Result<String>,
     onSaveSftpFile: suspend (sessionId: String, path: String, content: String) -> Result<Unit>,
     onCreateSftpDir: suspend (sessionId: String, parentPath: String, name: String) -> Result<Unit>,
+    onRenameSftpEntry: suspend (sessionId: String, oldPath: String, newName: String) -> Result<Unit>,
+    onChmodSftpEntry: suspend (sessionId: String, path: String, octalMode: Int) -> Result<Unit>,
+    onDeleteSftpEntry: suspend (sessionId: String, path: String) -> Result<Unit>,
+    onUploadSftpStream: suspend (
+        sessionId: String,
+        remoteDirPath: String,
+        fileName: String,
+        totalBytes: Long,
+        openInput: () -> InputStream?,
+    ) -> Result<Unit>,
+    onDownloadSftpStream: suspend (
+        sessionId: String,
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+    ) -> Result<Unit>,
+    onCancelSftpTransfer: (sessionId: String) -> Unit,
     onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -228,10 +257,21 @@ fun SessionsScreen(
             val savedToast = stringResource(R.string.sftp_saved)
             SftpBrowserPanel(
                 session = active,
+                showHiddenFiles = state.sftpShowHiddenFiles,
+                onToggleHiddenFiles = onToggleSftpHiddenFiles,
                 onNavigate = { targetPath -> scope.launch { onLoadSftp(active.id, targetPath) } },
                 onRefresh = { scope.launch { onLoadSftp(active.id, active.currentSftpPath) } },
                 onCreateDir = { dirName ->
                     onCreateSftpDir(active.id, active.currentSftpPath, dirName)
+                },
+                onRenameEntry = { oldPath, newName ->
+                    onRenameSftpEntry(active.id, oldPath, newName)
+                },
+                onChmodEntry = { path, octalMode ->
+                    onChmodSftpEntry(active.id, path, octalMode)
+                },
+                onDeleteEntry = { path ->
+                    onDeleteSftpEntry(active.id, path)
                 },
                 onReadFile = { filePath -> onReadSftpFile(active.id, filePath) },
                 onSaveFile = { filePath, content ->
@@ -239,6 +279,14 @@ fun SessionsScreen(
                         if (res.isSuccess) onBannerMessage(savedToast)
                     }
                 },
+                onUploadStream = { fileName, totalBytes, openInput ->
+                    onUploadSftpStream(active.id, active.currentSftpPath, fileName, totalBytes, openInput)
+                },
+                onDownloadStream = { remotePath, fileName, openOutput ->
+                    onDownloadSftpStream(active.id, remotePath, fileName, openOutput)
+                },
+                onCancelTransfer = { onCancelSftpTransfer(active.id) },
+                onBannerMessage = onBannerMessage,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -248,80 +296,276 @@ fun SessionsScreen(
 @Composable
 private fun SftpBrowserPanel(
     session: LiveSshSession,
+    showHiddenFiles: Boolean,
+    onToggleHiddenFiles: () -> Unit,
     onNavigate: (String) -> Unit,
     onRefresh: () -> Unit,
     onCreateDir: suspend (String) -> Result<Unit>,
+    onRenameEntry: suspend (String, String) -> Result<Unit>,
+    onChmodEntry: suspend (String, Int) -> Result<Unit>,
+    onDeleteEntry: suspend (String) -> Result<Unit>,
     onReadFile: suspend (String) -> Result<String>,
     onSaveFile: suspend (String, String) -> Result<Unit>,
+    onUploadStream: suspend (String, Long, () -> InputStream?) -> Result<Unit>,
+    onDownloadStream: suspend (String, String, () -> OutputStream?) -> Result<Unit>,
+    onCancelTransfer: () -> Unit,
+    onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    val uploadDoneToast = stringResource(R.string.sftp_upload_done)
+    val downloadDoneToast = stringResource(R.string.sftp_download_done)
+    val cancelledToast = stringResource(R.string.sftp_transfer_cancelled)
+    val renamedToast = stringResource(R.string.sftp_renamed)
+    val chmodDoneToast = stringResource(R.string.sftp_chmod_done)
+    val chmodInvalidToast = stringResource(R.string.sftp_chmod_invalid)
+    val deletedToast = stringResource(R.string.sftp_deleted)
+
     var showNewDirDialog by remember { mutableStateOf(false) }
     var newDirName by remember { mutableStateOf("") }
+
+    var actionEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var pendingDownloadEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var renamingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var chmodEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var chmodText by remember { mutableStateOf("") }
+    var deletingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+
     var editingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var editorText by remember { mutableStateOf("") }
     var editorBusy by remember { mutableStateOf(false) }
     var editorError by remember { mutableStateOf<String?>(null) }
+
+    val uploadLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val (displayName, sizeBytes) = resolveLocalDocumentMeta(context, uri)
+        scope.launch {
+            try {
+                onUploadStream(displayName, sizeBytes) {
+                    context.contentResolver.openInputStream(uri)
+                }.onSuccess {
+                    onBannerMessage(uploadDoneToast)
+                }.onFailure { err ->
+                    onBannerMessage(err.message ?: uploadDoneToast)
+                }
+            } catch (_: CancellationException) {
+                onBannerMessage(cancelledToast)
+            }
+        }
+    }
+
+    val downloadLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri: Uri? ->
+        val target = pendingDownloadEntry
+        pendingDownloadEntry = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                onDownloadStream(target.path, target.name) {
+                    context.contentResolver.openOutputStream(uri, "wt")
+                        ?: context.contentResolver.openOutputStream(uri)
+                }.onSuccess {
+                    onBannerMessage(downloadDoneToast)
+                }.onFailure { err ->
+                    onBannerMessage(err.message ?: downloadDoneToast)
+                }
+            } catch (_: CancellationException) {
+                onBannerMessage(cancelledToast)
+            }
+        }
+    }
+
+    val visibleEntries = remember(session.sftpEntries, showHiddenFiles) {
+        if (showHiddenFiles) session.sftpEntries else session.sftpEntries.filterNot { it.isHidden }
+    }
+
+    val openEditorFor: (RemoteFileEntry) -> Unit = { entry ->
+        editingEntry = entry
+        editorText = ""
+        editorError = null
+        editorBusy = true
+        scope.launch {
+            onReadFile(entry.path)
+                .onSuccess { editorText = it }
+                .onFailure { editorError = it.message }
+            editorBusy = false
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(OrbitMidnight.Canvas),
     ) {
-        Row(
+        // Path & SFTP Action Toolbar
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(OrbitMidnight.Panel)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Surface(
-                onClick = { onNavigate(parentPath(session.currentSftpPath)) },
-                shape = RoundedCornerShape(6.dp),
-                color = OrbitMidnight.Control,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Surface(
+                    onClick = { onNavigate(parentPath(session.currentSftpPath)) },
+                    shape = RoundedCornerShape(6.dp),
+                    color = OrbitMidnight.Control,
+                ) {
+                    Text(
+                        text = stringResource(R.string.sftp_up),
+                        color = OrbitMidnight.Foreground,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
                 Text(
-                    text = stringResource(R.string.sftp_up),
-                    color = OrbitMidnight.Foreground,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    text = session.currentSftpPath,
+                    color = OrbitMidnight.Primary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
-            Text(
-                text = session.currentSftpPath,
-                color = OrbitMidnight.Primary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Surface(
-                onClick = { newDirName = ""; showNewDirDialog = true },
-                shape = RoundedCornerShape(6.dp),
-                color = OrbitMidnight.Control,
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = stringResource(R.string.sftp_new_dir),
-                    color = OrbitMidnight.Foreground,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                )
-            }
-            Surface(
-                onClick = onRefresh,
-                shape = RoundedCornerShape(6.dp),
-                color = OrbitMidnight.Control,
-            ) {
-                Text(
-                    text = stringResource(R.string.sftp_refresh),
-                    color = OrbitMidnight.Muted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                )
+                Surface(
+                    onClick = { uploadLauncher.launch(arrayOf("*/*")) },
+                    enabled = session.sftpTransfer == null,
+                    shape = RoundedCornerShape(6.dp),
+                    color = OrbitMidnight.Primary,
+                ) {
+                    Text(
+                        text = stringResource(R.string.sftp_upload),
+                        color = OrbitMidnight.OnPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+                Surface(
+                    onClick = { newDirName = ""; showNewDirDialog = true },
+                    shape = RoundedCornerShape(6.dp),
+                    color = OrbitMidnight.Control,
+                ) {
+                    Text(
+                        text = stringResource(R.string.sftp_new_dir),
+                        color = OrbitMidnight.Foreground,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
+                Surface(
+                    onClick = onToggleHiddenFiles,
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (showHiddenFiles) OrbitMidnight.Primary.copy(alpha = 0.2f) else OrbitMidnight.Control,
+                    border = BorderStroke(
+                        1.dp,
+                        if (showHiddenFiles) OrbitMidnight.Primary.copy(alpha = 0.5f) else OrbitMidnight.Border,
+                    ),
+                ) {
+                    Text(
+                        text = stringResource(R.string.sftp_dotfiles),
+                        color = if (showHiddenFiles) OrbitMidnight.Primary else OrbitMidnight.Muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
+                Surface(
+                    onClick = onRefresh,
+                    shape = RoundedCornerShape(6.dp),
+                    color = OrbitMidnight.Control,
+                ) {
+                    Text(
+                        text = stringResource(R.string.sftp_refresh),
+                        color = OrbitMidnight.Muted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
             }
         }
+
+        // Active Streaming Transfer Progress Bar + Cancel
+        val transfer = session.sftpTransfer
+        if (transfer != null) {
+            Surface(
+                color = OrbitMidnight.NavBar,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (transfer.direction == SftpTransferDirection.UPLOAD) {
+                                    stringResource(R.string.sftp_uploading_fmt, transfer.fileName)
+                                } else {
+                                    stringResource(R.string.sftp_downloading_fmt, transfer.fileName)
+                                },
+                                color = OrbitMidnight.Foreground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = transfer.summaryText,
+                                color = OrbitMidnight.Muted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        TextButton(onClick = {
+                            onCancelTransfer()
+                            onBannerMessage(cancelledToast)
+                        }) {
+                            Text(stringResource(R.string.cancel), color = OrbitMidnight.Danger, fontSize = 12.sp)
+                        }
+                    }
+                    val frac = transfer.fraction
+                    if (frac != null) {
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            color = OrbitMidnight.Primary,
+                            trackColor = OrbitMidnight.Control,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = OrbitMidnight.Primary,
+                            trackColor = OrbitMidnight.Control,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+
         HorizontalDivider(color = OrbitMidnight.Border)
 
         val sftpErr = session.sftpError
@@ -336,7 +580,7 @@ private fun SftpBrowserPanel(
                     Text(sftpErr, color = OrbitMidnight.Danger, fontSize = 13.sp)
                 }
             }
-            session.sftpEntries.isEmpty() -> {
+            visibleEntries.isEmpty() -> {
                 Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
                     Text(stringResource(R.string.sftp_empty), color = OrbitMidnight.Muted, fontSize = 13.sp)
                 }
@@ -349,22 +593,13 @@ private fun SftpBrowserPanel(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     item { Spacer(Modifier.height(4.dp)) }
-                    items(session.sftpEntries, key = { it.path }) { entry ->
+                    items(visibleEntries, key = { it.path }) { entry ->
                         Surface(
                             onClick = {
                                 if (entry.isDir) {
                                     onNavigate(entry.path)
                                 } else {
-                                    editingEntry = entry
-                                    editorText = ""
-                                    editorError = null
-                                    editorBusy = true
-                                    scope.launch {
-                                        onReadFile(entry.path)
-                                            .onSuccess { editorText = it }
-                                            .onFailure { editorError = it.message }
-                                        editorBusy = false
-                                    }
+                                    actionEntry = entry
                                 }
                             },
                             shape = RoundedCornerShape(10.dp),
@@ -377,33 +612,59 @@ private fun SftpBrowserPanel(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = if (entry.isDir) "DIR" else "FILE",
+                                            color = if (entry.isDir) OrbitMidnight.Primary else OrbitMidnight.Muted,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            text = entry.name,
+                                            color = OrbitMidnight.Foreground,
+                                            fontSize = 13.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = "${entry.symbolicPermissions} · ${entry.octalMode}",
+                                        color = OrbitMidnight.Muted,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f),
                                 ) {
                                     Text(
-                                        text = if (entry.isDir) "DIR" else "FILE",
-                                        color = if (entry.isDir) OrbitMidnight.Primary else OrbitMidnight.Muted,
-                                        fontSize = 10.sp,
+                                        text = entry.formattedSize,
+                                        color = OrbitMidnight.Muted,
+                                        fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
                                     )
-                                    Text(
-                                        text = entry.name,
-                                        color = OrbitMidnight.Foreground,
-                                        fontSize = 13.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Surface(
+                                        onClick = { actionEntry = entry },
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = OrbitMidnight.Control,
+                                    ) {
+                                        Text(
+                                            text = "⋯",
+                                            color = OrbitMidnight.Foreground,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
                                 }
-                                Text(
-                                    text = entry.formattedSize,
-                                    color = OrbitMidnight.Muted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
                             }
                         }
                     }
@@ -411,6 +672,86 @@ private fun SftpBrowserPanel(
                 }
             }
         }
+    }
+
+    // Per-entry Termius-grade SFTP Action Sheet Dialog
+    val currentAction = actionEntry
+    if (currentAction != null) {
+        AlertDialog(
+            onDismissRequest = { actionEntry = null },
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Column {
+                    Text(
+                        text = currentAction.name,
+                        color = OrbitMidnight.Foreground,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${currentAction.symbolicPermissions} (${currentAction.octalMode}) · ${currentAction.formattedSize}",
+                        color = OrbitMidnight.Muted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!currentAction.isDir) {
+                        SftpActionRow(
+                            label = stringResource(R.string.sftp_download),
+                            color = OrbitMidnight.Primary,
+                            onClick = {
+                                actionEntry = null
+                                pendingDownloadEntry = currentAction
+                                downloadLauncher.launch(currentAction.name)
+                            },
+                        )
+                        SftpActionRow(
+                            label = stringResource(R.string.sftp_edit_text),
+                            color = OrbitMidnight.Foreground,
+                            onClick = {
+                                actionEntry = null
+                                openEditorFor(currentAction)
+                            },
+                        )
+                    }
+                    SftpActionRow(
+                        label = stringResource(R.string.sftp_rename),
+                        color = OrbitMidnight.Foreground,
+                        onClick = {
+                            actionEntry = null
+                            renameText = currentAction.name
+                            renamingEntry = currentAction
+                        },
+                    )
+                    SftpActionRow(
+                        label = stringResource(R.string.sftp_chmod),
+                        color = OrbitMidnight.Foreground,
+                        onClick = {
+                            actionEntry = null
+                            chmodText = currentAction.octalMode
+                            chmodEntry = currentAction
+                        },
+                    )
+                    SftpActionRow(
+                        label = stringResource(R.string.sftp_delete),
+                        color = OrbitMidnight.Danger,
+                        onClick = {
+                            actionEntry = null
+                            deletingEntry = currentAction
+                        },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionEntry = null }) {
+                    Text(stringResource(R.string.close), color = OrbitMidnight.Muted)
+                }
+            },
+        )
     }
 
     if (showNewDirDialog) {
@@ -423,12 +764,7 @@ private fun SftpBrowserPanel(
                     value = newDirName,
                     onValueChange = { newDirName = it },
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = OrbitMidnight.Primary,
-                        unfocusedBorderColor = OrbitMidnight.Border,
-                        focusedTextColor = OrbitMidnight.Foreground,
-                        unfocusedTextColor = OrbitMidnight.Foreground,
-                    ),
+                    colors = sftpTextFieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -438,7 +774,11 @@ private fun SftpBrowserPanel(
                     onClick = {
                         val name = newDirName.trim()
                         showNewDirDialog = false
-                        scope.launch { onCreateDir(name) }
+                        scope.launch {
+                            onCreateDir(name).onFailure { err ->
+                                err.message?.let(onBannerMessage)
+                            }
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = OrbitMidnight.Primary,
@@ -450,6 +790,136 @@ private fun SftpBrowserPanel(
             },
             dismissButton = {
                 TextButton(onClick = { showNewDirDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    val targetRename = renamingEntry
+    if (targetRename != null) {
+        AlertDialog(
+            onDismissRequest = { renamingEntry = null },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.sftp_rename), color = OrbitMidnight.Foreground) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    colors = sftpTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = renameText.isNotBlank() && renameText.trim() != targetRename.name,
+                    onClick = {
+                        val nextName = renameText.trim()
+                        renamingEntry = null
+                        scope.launch {
+                            onRenameEntry(targetRename.path, nextName)
+                                .onSuccess { onBannerMessage(renamedToast) }
+                                .onFailure { err -> err.message?.let(onBannerMessage) }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Primary,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingEntry = null }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    val targetChmod = chmodEntry
+    if (targetChmod != null) {
+        AlertDialog(
+            onDismissRequest = { chmodEntry = null },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.sftp_chmod), color = OrbitMidnight.Foreground) },
+            text = {
+                OutlinedTextField(
+                    value = chmodText,
+                    onValueChange = { chmodText = it },
+                    label = { Text(stringResource(R.string.sftp_chmod_hint), fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = sftpTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = chmodText.isNotBlank(),
+                    onClick = {
+                        val parsed = parseOctalPermission(chmodText)
+                        if (parsed == null) {
+                            onBannerMessage(chmodInvalidToast)
+                        } else {
+                            chmodEntry = null
+                            scope.launch {
+                                onChmodEntry(targetChmod.path, parsed)
+                                    .onSuccess { onBannerMessage(chmodDoneToast) }
+                                    .onFailure { err -> err.message?.let(onBannerMessage) }
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Primary,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { chmodEntry = null }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    val targetDelete = deletingEntry
+    if (targetDelete != null) {
+        AlertDialog(
+            onDismissRequest = { deletingEntry = null },
+            containerColor = OrbitMidnight.Panel,
+            title = { Text(stringResource(R.string.sftp_delete_confirm_title), color = OrbitMidnight.Foreground) },
+            text = {
+                Text(
+                    text = stringResource(R.string.sftp_delete_confirm_desc, targetDelete.name),
+                    color = OrbitMidnight.Muted,
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deletingEntry = null
+                        scope.launch {
+                            onDeleteEntry(targetDelete.path)
+                                .onSuccess { onBannerMessage(deletedToast) }
+                                .onFailure { err -> err.message?.let(onBannerMessage) }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Danger,
+                        contentColor = OrbitMidnight.Foreground,
+                    ),
+                ) {
+                    Text(stringResource(R.string.sftp_delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingEntry = null }) {
                     Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
                 }
             },
@@ -500,10 +970,9 @@ private fun SftpBrowserPanel(
             },
             confirmButton = {
                 Button(
-                    enabled = !editorBusy,
+                    enabled = !editorBusy && editorError == null,
                     onClick = {
                         editorBusy = true
-                        editorError = null
                         scope.launch {
                             onSaveFile(openEntry.path, editorText)
                                 .onSuccess { editingEntry = null }
@@ -516,21 +985,93 @@ private fun SftpBrowserPanel(
                         contentColor = OrbitMidnight.OnPrimary,
                     ),
                 ) {
-                    Text(stringResource(R.string.sftp_atomic_save), fontSize = 11.sp)
+                    Text(stringResource(R.string.sftp_atomic_save), fontSize = 12.sp)
                 }
             },
             dismissButton = {
-                TextButton(enabled = !editorBusy, onClick = { editingEntry = null }) {
-                    Text(stringResource(R.string.close), color = OrbitMidnight.Muted)
+                TextButton(
+                    enabled = !editorBusy,
+                    onClick = { editingEntry = null },
+                ) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
                 }
             },
         )
     }
 }
 
-private fun parentPath(path: String): String {
-    val trimmed = path.trimEnd('/')
-    if (trimmed.isEmpty() || trimmed == "/") return "/"
+@Composable
+private fun SftpActionRow(
+    label: String,
+    color: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = OrbitMidnight.Canvas,
+        border = BorderStroke(1.dp, OrbitMidnight.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = label,
+            color = color,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+        )
+    }
+}
+
+@Composable
+private fun sftpTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = OrbitMidnight.Primary,
+    unfocusedBorderColor = OrbitMidnight.Border,
+    focusedContainerColor = OrbitMidnight.Canvas,
+    unfocusedContainerColor = OrbitMidnight.Canvas,
+    focusedTextColor = OrbitMidnight.Foreground,
+    unfocusedTextColor = OrbitMidnight.Foreground,
+)
+
+private fun parseOctalPermission(raw: String): Int? {
+    val clean = raw.trim()
+    if (clean.length !in 3..4 || clean.any { it !in '0'..'7' }) return null
+    return clean.toIntOrNull(8)?.takeIf { it in 0..0xFFF }
+}
+
+private fun resolveLocalDocumentMeta(context: Context, uri: Uri): Pair<String, Long> {
+    var displayName = uri.lastPathSegment
+        ?.substringAfterLast('/')
+        ?.substringAfterLast(':')
+        ?.takeIf { it.isNotBlank() }
+        ?: "upload.bin"
+    var sizeBytes = -1L
+    runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    sizeBytes = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+    }
+    return displayName to sizeBytes.coerceAtLeast(0L)
+}
+
+private fun parentPath(current: String): String {
+    val trimmed = current.trimEnd('/')
+    if (trimmed.isEmpty()) return "/"
     val idx = trimmed.lastIndexOf('/')
     return if (idx <= 0) "/" else trimmed.substring(0, idx)
 }

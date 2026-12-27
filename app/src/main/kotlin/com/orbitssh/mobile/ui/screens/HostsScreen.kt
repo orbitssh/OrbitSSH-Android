@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.orbitssh.core.model.HostFilter
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
+import com.orbitssh.core.model.TeamSharedHost
 import com.orbitssh.mobile.R
 import com.orbitssh.mobile.ui.OrbitUiState
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
@@ -58,16 +59,20 @@ fun HostsScreen(
     state: OrbitUiState,
     connectedHostIds: Set<String>,
     onAddHost: () -> Unit,
+    onQuickCloudClick: () -> Unit,
     onQueryChange: (String) -> Unit,
     onFilterSelect: (HostFilter) -> Unit,
     onGroupSelect: (HostGroup) -> Unit,
     onToggleFavorite: (String) -> Unit,
     onConnectHost: (HostProfile, Boolean) -> Unit,
+    onConnectTeamHost: (TeamSharedHost, Boolean) -> Unit,
     onEditHost: (HostProfile) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val hosts = state.visibleHosts
+    val teamHosts = state.visibleTeamHosts
     val hostNamesById = remember(state.hosts) { state.hosts.associate { it.id to it.name } }
+    val cloudSignedIn = state.cloudAccount != null && !state.alternateWorkspaceActive
 
     Column(
         modifier = modifier
@@ -104,13 +109,19 @@ fun HostsScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Surface(
+                        onClick = onQuickCloudClick,
                         shape = RoundedCornerShape(999.dp),
-                        color = OrbitMidnight.Panel,
-                        border = BorderStroke(1.dp, OrbitMidnight.Border),
+                        color = if (cloudSignedIn) OrbitMidnight.Primary.copy(alpha = 0.14f) else OrbitMidnight.Panel,
+                        border = BorderStroke(
+                            1.dp,
+                            if (cloudSignedIn) OrbitMidnight.Primary.copy(alpha = 0.45f) else OrbitMidnight.Border,
+                        ),
                     ) {
                         Text(
-                            text = stringResource(R.string.local_encrypted_badge),
-                            color = OrbitMidnight.Muted,
+                            text = stringResource(
+                                if (cloudSignedIn) R.string.cloud_synced_badge else R.string.local_encrypted_badge,
+                            ),
+                            color = if (cloudSignedIn) OrbitMidnight.Primary else OrbitMidnight.Muted,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
@@ -249,7 +260,7 @@ fun HostsScreen(
 
         HorizontalDivider(color = OrbitMidnight.Border)
 
-        if (hosts.isEmpty()) {
+        if (hosts.isEmpty() && teamHosts.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -273,6 +284,7 @@ fun HostsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 item { Spacer(Modifier.height(4.dp)) }
+
                 items(hosts, key = { it.id }) { host ->
                     val isLive = host.id in connectedHostIds
                     val isPinned = state.knownHostPins.containsKey(host.trustKey)
@@ -288,6 +300,31 @@ fun HostsScreen(
                         onToggleFavorite = { onToggleFavorite(host.id) },
                     )
                 }
+
+                if (teamHosts.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.team_hosts_header),
+                            color = OrbitMidnight.Primary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(teamHosts, key = { "team-${it.teamId}-${it.hostId}" }) { teamHost ->
+                        val syntheticId = "team-${teamHost.teamId}-${teamHost.hostId}"
+                        val isLive = syntheticId in connectedHostIds
+                        val isPinned = state.knownHostPins.containsKey(teamHost.trustKey)
+                        TeamHostCard(
+                            teamHost = teamHost,
+                            isLive = isLive,
+                            isPinned = isPinned,
+                            onConnect = { onConnectTeamHost(teamHost, false) },
+                            onOpenSftp = { onConnectTeamHost(teamHost, true) },
+                        )
+                    }
+                }
+
                 item { Spacer(Modifier.height(12.dp)) }
             }
         }
@@ -395,6 +432,19 @@ private fun HostCard(
                         .weight(1f)
                         .horizontalScroll(rememberScrollState()),
                 ) {
+                    host.customGroupRaw?.takeIf { it.isNotBlank() }?.let { rawGroup ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = OrbitMidnight.Control,
+                        ) {
+                            Text(
+                                text = rawGroup,
+                                color = OrbitMidnight.Primary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     jumpHostLabel?.let { jump ->
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -451,6 +501,130 @@ private fun HostCard(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TeamHostCard(
+    teamHost: TeamSharedHost,
+    isLive: Boolean,
+    isPinned: Boolean,
+    onConnect: () -> Unit,
+    onOpenSftp: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = OrbitMidnight.Panel,
+        border = BorderStroke(
+            1.dp,
+            if (isLive) OrbitMidnight.Success.copy(alpha = 0.5f) else OrbitMidnight.Primary.copy(alpha = 0.35f),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(enabled = teamHost.canConnectSsh, onClick = onConnect),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        isLive -> OrbitMidnight.Success
+                                        isPinned -> OrbitMidnight.Primary
+                                        else -> OrbitMidnight.Warning
+                                    },
+                                ),
+                        )
+                        Text(
+                            text = teamHost.name,
+                            color = OrbitMidnight.Foreground,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "${teamHost.username}@${teamHost.hostname}:${teamHost.port}",
+                        color = OrbitMidnight.Muted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = OrbitMidnight.Border)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = OrbitMidnight.Primary.copy(alpha = 0.14f),
+                ) {
+                    Text(
+                        text = stringResource(R.string.team_badge_fmt, teamHost.teamName, teamHost.role),
+                        color = OrbitMidnight.Primary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+
+                if (teamHost.canConnectSsh) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            onClick = onOpenSftp,
+                            shape = RoundedCornerShape(8.dp),
+                            color = OrbitMidnight.Control,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.sftp),
+                                color = OrbitMidnight.Foreground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                        Surface(
+                            onClick = onConnect,
+                            shape = RoundedCornerShape(8.dp),
+                            color = OrbitMidnight.Primary,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.connect),
+                                color = OrbitMidnight.OnPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = stringResource(R.string.team_viewer_note),
+                        color = OrbitMidnight.Muted,
+                        fontSize = 11.sp,
+                    )
                 }
             }
         }

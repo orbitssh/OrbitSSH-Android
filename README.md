@@ -4,7 +4,7 @@
 
 <h1 align="center">OrbitSSH for Android</h1>
 
-<p align="center"><strong>Open-source native SSH &amp; SFTP client for Android — powered by Rust <code>russh</code>, Jetpack Compose, and Termux native terminal.</strong></p>
+<p align="center"><strong>Open-source native SSH, SFTP &amp; E2EE Cloud Sync client for Android — powered by Rust <code>russh</code>, Jetpack Compose, and Termux native terminal.</strong></p>
 
 <p align="center">
   <a href="https://orbitssh.com">Website</a> ·
@@ -18,10 +18,11 @@ OrbitSSH Android is built as a standalone multi-module project with **zero billi
 
 | Layer | Technology | Responsibility |
 | --- | --- | --- |
-| **SSH / SFTP / Tunnel Core** | Rust `orbitssh-core` (`russh`, `russh-sftp`, `ring`, `zeroize`, async `UniFFI`) | Non-blocking async SSH transport, decoupled TOFU verification, Jump Host (`direct-tcpip`), Local Port Forwarding (`-L`), Ed25519 keygen/import, atomic SFTP saves (`posix-rename@openssh.com` + mode preservation) |
-| **Encrypted Local Vault** | `:core:storage` (`SQLite` WAL + Android Keystore `AES-256-GCM` + `PBKDF2-HMAC-SHA256`) | Persists hosts, pinned host fingerprints, snippets, port-forward rules, and hardware-encrypted private keys/passwords; supports primary App Lock, Biometric Unlock, and isolated Duress workspace |
+| **SSH / SFTP / E2EE Core** | Rust `orbitssh-core` (`russh`, `russh-sftp`, `ring`, `argon2`, `curve25519-dalek`, `zeroize`, async `UniFFI`) | Non-blocking async SSH transport, decoupled TOFU verification, Jump Host (`direct-tcpip`), Local Port Forwarding (`-L`), Ed25519 keygen/import, streaming SFTP upload/download/rename/chmod/delete + `posix-rename@openssh.com` atomic writes, and Orbit Cloud / Team zero-knowledge E2EE + v1/v2 3-way merge |
+| **Orbit Cloud & Team Sync** | `OrbitCloudSyncEngine` + `HttpsOrbitCloudTransport` | 100% wire-compatible with OrbitSSH Desktop (`PBKDF2-SHA256` zero-knowledge `authKey`, TOTP/YubiOTP MFA, `AES-256-GCM` `SyncedFile` with `ETag` conditional writes, lossless preservation of Desktop-only collections & Convergent Sync v2 registers, and X25519 Team shared host discovery/ephemeral connect) |
+| **Encrypted Local Vault** | `:core:storage` (`SQLite` WAL + Android Keystore `AES-256-GCM` + `PBKDF2-HMAC-SHA256`) | Persists hosts, pinned host fingerprints, snippets, port-forward rules, and hardware-encrypted private keys/passwords/tokens; supports primary App Lock, Biometric Unlock, and isolated Duress workspace |
 | **Terminal Engine** | Termux `terminal-emulator` + `terminal-view` (Apache-2.0) | Native Canvas rendering, ANSI/24-bit color, CJK Pinyin composing overlay, long-press/transcript copy, sticky extra-keys bar, multi-line paste confirmation |
-| **Session Lifecycle** | `SshSessionService` (`ForegroundService` `specialUse`) + `SessionRepository` | Sequential FIFO input channel per session, background survival without Android 15 6-hour `dataSync` cap, graceful SSH disconnect on service teardown |
+| **Session Lifecycle** | `SshSessionService` (`ForegroundService` `specialUse`) + `SessionRepository` | Sequential FIFO input channel per session, background survival without Android 15 6-hour `dataSync` cap, cancellable 64 KiB streaming SFTP transfers, graceful SSH disconnect on service teardown |
 | **UI & Localization** | Kotlin + Jetpack Compose (Material 3) + bilingual resources (`en`, `zh-rCN`) | Midnight design language aligned with OrbitSSH Desktop; zero hardcoded UI strings |
 
 ## Module Structure
@@ -29,16 +30,16 @@ OrbitSSH Android is built as a standalone multi-module project with **zero billi
 ```text
 OrbitSSH-Android/
 ├── rust/
-│   ├── orbitssh-core/     # Async russh + russh-sftp + keygen + jump/forwarding + E2E tests
+│   ├── orbitssh-core/     # Async russh + streaming SFTP + Cloud/Team E2EE + v1/v2 merge + E2E tests
 │   └── uniffi-bindgen/    # Kotlin UniFFI binding generator
 ├── core/
-│   ├── model/             # Pure Kotlin domain models & host/trust/forwarding policies
+│   ├── model/             # Pure Kotlin domain models & host/trust/forwarding/SFTP/cloud policies
 │   ├── bridge/            # Auto-triggered Gradle->Rust build, R8 rules & zeroizing coroutine bridge
 │   ├── storage/           # SQLite WAL + Android Keystore AES-256-GCM + PBKDF2 lock verifier
 │   └── terminal/          # Termux Canvas view, CJK IME composition, themes, extra keys, paste guard
 ├── service/
-│   └── session/           # specialUse ForegroundService, FIFO writer & SessionRepository
-└── app/                   # Compose UI, Midnight theme, OrbitViewModel, BiometricPrompt, i18n
+│   └── session/           # specialUse ForegroundService, FIFO writer, streaming SFTP & SessionRepository
+└── app/                   # Compose UI, OrbitCloudSyncEngine, OrbitViewModel, BiometricPrompt, i18n
 ```
 
 ## Build from Source
@@ -48,7 +49,7 @@ Prerequisites: JDK 17, Android SDK 35 (`build-tools;35.0.0`, `ndk;27.2.12479018`
 Gradle automatically compiles `orbitssh-core` for Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`) and generates Kotlin UniFFI bindings via `:core:bridge:buildRustAndroid` before compiling Kotlin:
 
 ```sh
-# 1. Run Rust unit & end-to-end SSH/SFTP integration tests
+# 1. Run Rust unit & end-to-end SSH/SFTP/Cloud-E2EE integration tests
 cd rust && cargo test --locked && cd ..
 
 # 2. Run all Gradle unit tests, Lint, Debug APK, and R8-minified Release APK
@@ -70,9 +71,10 @@ Outputs:
 ## Security Baseline
 
 - `android:allowBackup="false"`, `android:usesCleartextTraffic="false"`, and `FLAG_SECURE` enforced on `MainActivity`.
-- Hardware-backed Android Keystore `AES-256-GCM` encryption (with per-record AAD) for SSH private keys, saved passwords, and lock verifiers; plaintext secrets are passed as `ByteArray` / `Vec<u8>` and zeroized immediately after use.
+- Hardware-backed Android Keystore `AES-256-GCM` encryption (with per-record AAD) for SSH private keys, saved passwords, cloud tokens/baselines, and lock verifiers; plaintext secrets are passed as `ByteArray` / `Vec<u8>` and zeroized immediately after use.
+- Zero-knowledge Orbit Cloud & Team cryptography: raw account passwords never leave the device (`auth:<email>` PBKDF2-HMAC-SHA256 210k), personal vaults use client-side `AES-256-GCM` (`PBKDF2` 600k / `Argon2id`) with `ETag` conditional writes, and Team credentials are unsealed via X25519 + HKDF-SHA256 in memory only at connection time.
 - Strict host key verification: async TOFU prompt (decoupled from network handshake timeout) and hard block when a pinned fingerprint changes, with fingerprint inspection and revocation in Settings.
-- Atomic remote file saves via sibling `.orbitssh-<uuid>.partial`, permission preservation, and `posix-rename@openssh.com` (with safe backup-swap fallback for legacy SFTP v3 servers).
+- Streaming atomic SFTP uploads and text edits via sibling `.orbitssh-<uuid>.partial`, permission preservation, cancellation cleanup, and `posix-rename@openssh.com` (with safe backup-swap fallback for legacy SFTP v3 servers).
 - Real `PBKDF2-HMAC-SHA256` (210,000 iterations) App Lock, Android `BiometricPrompt` unlock, idle background auto-lock, and separate Duress password disconnecting live sessions into an isolated workspace.
 - Zero in-app purchases, pricing, or checkout flows.
 
