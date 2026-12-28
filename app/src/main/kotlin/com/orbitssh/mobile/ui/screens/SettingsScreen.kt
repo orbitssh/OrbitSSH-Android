@@ -103,6 +103,9 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { Spacer(Modifier.height(4.dp)) }
+            if (state.resumeBrowserLogin && !state.alternateWorkspaceActive) {
+                item { Text(stringResource(R.string.cloud_resume_after_lock), color = OrbitMidnight.Foreground) }
+            }
 
             if (state.alternateWorkspaceActive) {
                 item {
@@ -381,26 +384,28 @@ fun SettingsScreen(
                         }
                         HorizontalDivider(color = OrbitMidnight.Border)
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(stringResource(R.string.biometric_unlock), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Text(stringResource(R.string.biometric_sub), color = OrbitMidnight.Muted, fontSize = 12.sp)
+                        if (!state.alternateWorkspaceActive) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(stringResource(R.string.biometric_unlock), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text(stringResource(R.string.biometric_sub), color = OrbitMidnight.Muted, fontSize = 12.sp)
+                                }
+                                Switch(
+                                    checked = state.biometricEnabled,
+                                    onCheckedChange = onBiometricToggle,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = OrbitMidnight.OnPrimary,
+                                        checkedTrackColor = OrbitMidnight.Primary,
+                                        uncheckedTrackColor = OrbitMidnight.Control,
+                                    ),
+                                )
                             }
-                            Switch(
-                                checked = state.biometricEnabled,
-                                onCheckedChange = onBiometricToggle,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = OrbitMidnight.OnPrimary,
-                                    checkedTrackColor = OrbitMidnight.Primary,
-                                    uncheckedTrackColor = OrbitMidnight.Control,
-                                ),
-                            )
+                            HorizontalDivider(color = OrbitMidnight.Border)
                         }
-                        HorizontalDivider(color = OrbitMidnight.Border)
 
                         Column {
                             Text(stringResource(R.string.flag_secure_title), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)

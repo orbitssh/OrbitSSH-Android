@@ -112,6 +112,7 @@ fun HostsScreen(
                     )
                     Surface(
                         onClick = onQuickCloudClick,
+                        enabled = !state.alternateWorkspaceActive && !state.workspaceLocked,
                         shape = RoundedCornerShape(999.dp),
                         color = if (cloudSignedIn) OrbitMidnight.Primary.copy(alpha = 0.14f) else OrbitMidnight.Panel,
                         border = BorderStroke(

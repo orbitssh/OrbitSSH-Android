@@ -106,7 +106,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        viewModel.onAppBackgrounded()
+        if (!isChangingConfigurations) viewModel.onAppBackgrounded()
         viewModel.unbindSessions()
         super.onStop()
     }
@@ -117,10 +117,19 @@ private fun OrbitAndroidApp(
     activity: FragmentActivity,
     viewModel: OrbitViewModel,
 ) {
-    val context = LocalContext.current
     val state by viewModel.state.collectAsState()
-    val sessions by viewModel.sessions.collectAsState()
-    val activeForwards by viewModel.activeForwards.collectAsState()
+    if (!state.vaultLoaded) return
+    // Discard remembered dialogs, draft credentials, editing hosts and visible snackbars on a workspace change.
+    androidx.compose.runtime.key(state.workspaceLocked, state.alternateWorkspaceActive) {
+        OrbitWorkspaceContent(activity, viewModel, state)
+    }
+}
+
+@Composable
+private fun OrbitWorkspaceContent(activity: FragmentActivity, viewModel: OrbitViewModel, state: com.orbitssh.mobile.ui.OrbitUiState) {
+    val context = LocalContext.current
+    val sessions = if (state.workspaceLocked || state.alternateWorkspaceActive) emptyList() else viewModel.sessions.collectAsState().value
+    val activeForwards = if (state.workspaceLocked || state.alternateWorkspaceActive) emptyMap() else viewModel.activeForwards.collectAsState().value
 
     val snackbarHostState = remember { SnackbarHostState() }
     val notificationPermLauncher = rememberLauncherForActivityResult(
@@ -192,6 +201,7 @@ private fun OrbitAndroidApp(
     }
 
     val triggerBiometric: () -> Unit = {
+        val epoch = viewModel.unlockGeneration()
         BiometricUnlockHelper.promptUnlock(
             activity = activity,
             title = biometricTitle,
@@ -199,7 +209,7 @@ private fun OrbitAndroidApp(
             negativeButtonText = usePasswordLabel,
             onAuthenticated = {
                 lockError = null
-                viewModel.unlockWithPrimary()
+                viewModel.unlockWithBiometric(epoch)
             },
             onError = { err -> lockError = err },
         )
@@ -297,7 +307,8 @@ private fun OrbitAndroidApp(
                     connectedHostIds = connectedHostIds,
                     onAddHost = { showNewHostDialog = true },
                     onImportSshConfig = { showImportSshConfigDialog = true },
-                    onQuickCloudClick = {
+                    onQuickCloudClick = quick@{
+                        if (state.alternateWorkspaceActive || state.workspaceLocked) return@quick
                         if (state.cloudAccount != null && state.hasSavedCloudMasterPassword) {
                             viewModel.syncOrbitCloudNow(
                                 masterPasswordInput = null,

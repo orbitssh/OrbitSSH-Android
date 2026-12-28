@@ -181,6 +181,6 @@ class CloudLoginVerificationTest {
         assertFalse(saved)
         val result = runCatching { optionalLoginProfile<String> { throw CancellationException("canceled") } }
         assertTrue(result.exceptionOrNull() is CancellationException)
-        assertNull(optionalLoginProfile<String> { throw java.io.IOException("offline") })
+        assertNull(optionalLoginProfile<String> { throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "offline", transientAvailability = true) })
     }
 }

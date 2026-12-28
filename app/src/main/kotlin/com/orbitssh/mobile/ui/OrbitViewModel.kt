@@ -47,11 +47,23 @@ import com.orbitssh.service.session.AndroidSessionRepository
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionRepository
 import kotlinx.coroutines.CancellationException
+import com.orbitssh.core.storage.WorkspaceAccess
+import com.orbitssh.mobile.cloud.BrowserResume
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -166,6 +178,7 @@ data class OrbitUiState(
     val cloudHistoryVersions: List<CloudBackupVersionItem> = emptyList(),
     val cloudHistoryLoading: Boolean = false,
     val cloudBusy: Boolean = false,
+    val resumeBrowserLogin: Boolean = false,
     val cloudMfaChallenge: PendingCloudMfaState? = null,
     val teams: List<OrbitTeamSummary> = emptyList(),
     val teamSharedHosts: List<TeamSharedHost> = emptyList(),
@@ -199,39 +212,94 @@ class OrbitViewModel(
     cloudTransport: OrbitCloudTransport = HttpsOrbitCloudTransport(),
     private val clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
     ioDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val workspaceAccess: WorkspaceAccess = WorkspaceAccess(),
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(OrbitUiState())
     val state: StateFlow<OrbitUiState> = _state.asStateFlow()
 
+    private var operations = SupervisorJob(viewModelScope.coroutineContext[Job])
+    private val primaryScope: CoroutineScope get() = CoroutineScope(
+        viewModelScope.coroutineContext + operations + workspaceAccess.lease(),
+    )
+    private val resumeSlot = BrowserResume()
+    private var backgroundTimer: Job? = null
+    private var primaryBiometric = false
+    private var loginGeneration = 0L
     private val loginInteraction = CloudBrowserInteraction()
     val cloudBrowserPrompt = loginInteraction.prompt
     private var cloudLoginJob: Job? = null
     fun cloudBrowserOpened() = loginInteraction.browserOpened()
     fun continueCloudVerification() {
-        if (!_state.value.workspaceLocked && !_state.value.alternateWorkspaceActive) loginInteraction.check()
+        if (workspaceAccess.isPrimary() && backgroundedAtElapsedMs == null) loginInteraction.check()
     }
-    fun cancelCloudVerification() { cloudLoginJob?.cancel() }
+    fun cancelCloudVerification() {
+        invalidateLogin(preserveResume = false)
+    }
+    private fun invalidateLogin(preserveResume: Boolean) {
+        workspaceAccess.invalidateLogin()
+        loginGeneration++
+        val active = cloudLoginJob?.isActive == true
+        cloudLoginJob?.cancel()
+        loginInteraction.abort()
+        cloudLoginJob = null
+        if (!preserveResume) resumeSlot.clear()
+        if (active || _state.value.resumeBrowserLogin) _state.update {
+            it.copy(cloudBusy = if (active) false else it.cloudBusy, resumeBrowserLogin = false)
+        }
+    }
+    fun unlockGeneration(): Long = workspaceAccess.generation()
+
 
     private val cloudEngine = OrbitCloudSyncEngine(
         storage = storage,
         coreBridge = coreBridge,
         transport = cloudTransport,
         appVersion = BuildConfig.VERSION_NAME,
+        workspace = workspaceAccess,
+        browserResume = resumeSlot,
         approveLogin = { challenge ->
             if (_state.value.workspaceLocked || _state.value.alternateWorkspaceActive) throw CancellationException()
-            loginInteraction.awaitApproval(challenge) { cloudTransport.pollLoginVerification(challenge) }
+            loginInteraction.awaitApproval(challenge, browserAlreadyOpened = resumeSlot.previouslyOpened(challenge)) {
+                cloudTransport.pollLoginVerification(challenge)
+            }
+            if (backgroundedAtElapsedMs != null || !workspaceAccess.isPrimary()) throw CancellationException()
         },
     )
 
-    val sessions: StateFlow<List<LiveSshSession>> = sessionRepo.sessions
-    val activeForwards: StateFlow<Map<String, Int>> = sessionRepo.activeForwards
+    private suspend fun publishPrimary(update: (OrbitUiState) -> OrbitUiState) {
+        val ctx = currentCoroutineContext()
+        workspaceAccess.commit(ctx) { _state.update(update) }
+    }
+
+    val sessions: StateFlow<List<LiveSshSession>> = state.combine(sessionRepo.sessions) { s, items ->
+        if (s.vaultLoaded && !s.workspaceLocked && !s.alternateWorkspaceActive) items else emptyList()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val activeForwards: StateFlow<Map<String, Int>> = state.combine(sessionRepo.activeForwards) { s, items ->
+        if (s.vaultLoaded && !s.workspaceLocked && !s.alternateWorkspaceActive) items else emptyMap()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private var backgroundedAtElapsedMs: Long? = null
 
     init {
         viewModelScope.launch(ioDispatcher) {
-            reloadFromStorage(initialLoad = true)
+            // Verify lock metadata before materializing any primary-vault rows, even briefly.
+            try {
+                val lock = storage.loadLockSettings()
+                primaryBiometric = lock.biometric
+                if (lock.enabled) {
+                    _state.update { it.copy(vaultLoaded = true, workspaceLocked = true, hasPrimaryLockPassword = true,
+                        biometricEnabled = lock.biometric, autoLockTimeoutSeconds = lock.timeoutSeconds) }
+                } else {
+                    workspaceAccess.transition(true)
+                    withContext(workspaceAccess.lease()) { reloadFromStorage() }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                workspaceAccess.transition(false)
+                _state.update { OrbitUiState(vaultLoaded = true, workspaceLocked = true,
+                    hasPrimaryLockPassword = true, coreVersion = it.coreVersion) }
+            }
         }
         viewModelScope.launch(ioDispatcher) {
             val ver = coreBridge.loadCoreVersion()
@@ -239,51 +307,78 @@ class OrbitViewModel(
         }
     }
 
-    private suspend fun reloadFromStorage(initialLoad: Boolean = false) {
+    private suspend fun reloadFromStorage() {
         val snap = storage.loadSnapshot()
-        _state.update { cur ->
-            cur.copy(
-                vaultLoaded = true,
-                hosts = snap.hosts,
-                knownHostPins = snap.knownHostPins,
-                keys = snap.keys,
-                passwords = snap.passwords,
-                snippets = snap.snippets,
-                forwards = snap.forwards,
-                terminalTheme = snap.preferences.terminalTheme,
-                terminalFontSizeSp = snap.preferences.terminalFontSizeSp,
-                biometricEnabled = snap.preferences.biometricEnabled,
-                autoLockTimeoutSeconds = snap.preferences.autoLockTimeoutSeconds,
-                sftpShowHiddenFiles = snap.preferences.sftpShowHiddenFiles,
-                hasPrimaryLockPassword = snap.hasPrimaryLockPassword,
-                hasDuressPassword = snap.hasDuressPassword,
-                cloudAccount = snap.cloudAccount,
-                hasSavedCloudMasterPassword = snap.hasSavedCloudMasterPassword,
-                duressCloudAction = snap.duressCloudAction,
-                hasDuressCloudTicket = snap.hasDuressCloudTicket,
-                workspaceLocked = if (initialLoad) snap.hasPrimaryLockPassword else cur.workspaceLocked,
-            )
+        val ctx = currentCoroutineContext()
+        workspaceAccess.commit(ctx) {
+            primaryBiometric = snap.preferences.biometricEnabled
+            _state.update { cur ->
+                cur.copy(
+                    vaultLoaded = true,
+                    hosts = snap.hosts,
+                    knownHostPins = snap.knownHostPins,
+                    keys = snap.keys,
+                    passwords = snap.passwords,
+                    snippets = snap.snippets,
+                    forwards = snap.forwards,
+                    terminalTheme = snap.preferences.terminalTheme,
+                    terminalFontSizeSp = snap.preferences.terminalFontSizeSp,
+                    biometricEnabled = snap.preferences.biometricEnabled,
+                    autoLockTimeoutSeconds = snap.preferences.autoLockTimeoutSeconds,
+                    sftpShowHiddenFiles = snap.preferences.sftpShowHiddenFiles,
+                    hasPrimaryLockPassword = snap.hasPrimaryLockPassword,
+                    hasDuressPassword = snap.hasDuressPassword,
+                    cloudAccount = snap.cloudAccount,
+                    hasSavedCloudMasterPassword = snap.hasSavedCloudMasterPassword,
+                    duressCloudAction = snap.duressCloudAction,
+                    hasDuressCloudTicket = snap.hasDuressCloudTicket,
+                    workspaceLocked = false,
+                )
+            }
         }
     }
 
     fun bindSessions() = sessionRepo.bind()
     fun unbindSessions() = sessionRepo.unbind()
 
+    private fun waitingInBrowser() = cloudBrowserPrompt.value?.stage in setOf(
+        VerificationStage.AWAITING_USER, VerificationStage.NOT_READY, VerificationStage.CHECK_FAILED,
+    )
     fun onAppBackgrounded() {
-        if (cloudBrowserPrompt.value?.stage == VerificationStage.CHECKING) cancelCloudVerification()
+        if (backgroundedAtElapsedMs != null) return
         backgroundedAtElapsedMs = clockElapsedMs()
+        // A cleared dialog can mean the proof succeeded but /login or /me is still in flight.
+        if (!waitingInBrowser() && cloudLoginJob?.isActive == true) cancelCloudVerification()
+        val s = _state.value
+        if (s.hasPrimaryLockPassword && !s.workspaceLocked) {
+            val epoch = workspaceAccess.generation()
+            backgroundTimer = viewModelScope.launch {
+                delay(s.autoLockTimeoutSeconds * 1_000L)
+                if (backgroundedAtElapsedMs != null && workspaceAccess.generation() == epoch) autoLock()
+            }
+        }
+    }
+
+    private fun autoLock() {
+        val keep = workspaceAccess.isPrimary() && waitingInBrowser()
+        if (keep) {
+            resumeSlot.detach()
+            val lifetime = resumeSlot.remainingMs()
+            viewModelScope.launch {
+                delay(lifetime)
+                if (!resumeSlot.hasDetached()) _state.update { it.copy(resumeBrowserLogin = false) }
+            }
+        }
+        closeWorkspace(locked = true, preserveResume = keep)
     }
 
     fun onAppForegrounded() {
         val bgAt = backgroundedAtElapsedMs ?: return
-        backgroundedAtElapsedMs = null
+        backgroundTimer?.cancel()
         val s = _state.value
-        if (s.hasPrimaryLockPassword && !s.workspaceLocked) {
-            val elapsedMs = clockElapsedMs() - bgAt
-            if (elapsedMs >= s.autoLockTimeoutSeconds * 1_000L) {
-                lockWorkspace()
-            }
-        }
+        if (s.hasPrimaryLockPassword && !s.workspaceLocked &&
+            clockElapsedMs() - bgAt >= s.autoLockTimeoutSeconds * 1_000L) autoLock()
+        backgroundedAtElapsedMs = null
     }
 
     fun selectTab(tab: MainTab) {
@@ -294,21 +389,23 @@ class OrbitViewModel(
     fun setHostGroup(group: HostGroup) = _state.update { it.copy(hostGroup = group) }
     fun setHostQuery(query: String) = _state.update { it.copy(hostQuery = query) }
     fun clearBanner() = _state.update { it.copy(bannerMessage = null) }
-    fun postBanner(msg: String) = _state.update { it.copy(bannerMessage = msg) }
+    fun postBanner(msg: String) { if (workspaceAccess.isPrimary()) _state.update { it.copy(bannerMessage = msg) } }
 
     fun toggleFavorite(hostId: String) {
+        if (!workspaceAccess.isPrimary()) return
         val target = _state.value.hosts.firstOrNull { it.id == hostId } ?: return
         val updated = target.copy(favorite = !target.favorite)
         saveHost(updated)
     }
 
     fun saveHost(host: HostProfile) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { s ->
             val exists = s.hosts.any { it.id == host.id }
             val next = if (exists) s.hosts.map { if (it.id == host.id) host else it } else listOf(host) + s.hosts
             s.copy(hosts = next)
         }
-        viewModelScope.launch { storage.upsertHost(host) }
+        primaryScope.launch { storage.upsertHost(host) }
     }
 
     fun saveHostWithTotp(
@@ -317,17 +414,18 @@ class OrbitViewModel(
         clearTotp: Boolean,
         invalidTotpMessage: String,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         val trimmedTotp = rawTotpInput.trim()
         if (!clearTotp && trimmedTotp.isEmpty()) {
             saveHost(host)
             return
         }
-        viewModelScope.launch {
+        primaryScope.launch {
             if (clearTotp) {
                 storage.clearHostTotpUri(host.id)
                 val updated = host.copy(hasTotp = false)
                 storage.upsertHost(updated)
-                _state.update { s ->
+                publishPrimary { s ->
                     val exists = s.hosts.any { it.id == updated.id }
                     val next = if (exists) s.hosts.map { if (it.id == updated.id) updated else it } else listOf(updated) + s.hosts
                     s.copy(hosts = next)
@@ -345,7 +443,7 @@ class OrbitViewModel(
                 storage.saveHostTotpUri(host.id, uriBytes)
                 val updated = host.copy(hasTotp = true)
                 storage.upsertHost(updated)
-                _state.update { s ->
+                publishPrimary { s ->
                     val exists = s.hosts.any { it.id == updated.id }
                     val next = if (exists) s.hosts.map { if (it.id == updated.id) updated else it } else listOf(updated) + s.hosts
                     s.copy(hosts = next)
@@ -361,7 +459,8 @@ class OrbitViewModel(
         onCodeReady: (code: String, secondsRemaining: Int) -> Unit,
         errorMessage: String,
     ) {
-        viewModelScope.launch {
+        if (!workspaceAccess.isPrimary()) return
+        primaryScope.launch {
             val uriBytes = storage.readHostTotpUriUtf8(hostId)
             if (uriBytes == null) {
                 postBanner(errorMessage)
@@ -384,12 +483,13 @@ class OrbitViewModel(
         importedFmt: (Int) -> String,
         emptyMessage: String,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         val raw = configText.trim()
         if (raw.isEmpty()) {
             postBanner(emptyMessage)
             return
         }
-        viewModelScope.launch {
+        primaryScope.launch {
             val parsed = runCatching { coreBridge.parseSshConfig(raw) }.getOrDefault(emptyList())
             if (parsed.isEmpty()) {
                 postBanner(emptyMessage)
@@ -422,7 +522,7 @@ class OrbitViewModel(
                 )
             }
             createdHosts.forEach { h -> storage.upsertHost(h) }
-            _state.update { s ->
+            publishPrimary { s ->
                 s.copy(
                     hosts = createdHosts + s.hosts,
                     bannerMessage = importedFmt(createdHosts.size),
@@ -432,6 +532,7 @@ class OrbitViewModel(
     }
 
     fun deleteHost(hostId: String) {
+        if (!workspaceAccess.isPrimary()) return
         sessionRepo.sessions.value.filter { it.host.id == hostId }.forEach {
             sessionRepo.closeSession(it.id)
         }
@@ -442,7 +543,7 @@ class OrbitViewModel(
                 forwards = s.forwards.filterNot { it.hostId == hostId },
             )
         }
-        viewModelScope.launch { storage.deleteHost(hostId) }
+        primaryScope.launch { storage.deleteHost(hostId) }
     }
 
     fun createNewHost(
@@ -478,19 +579,22 @@ class OrbitViewModel(
     }
 
     fun pinHostKey(trustKey: String, algorithm: String, fingerprintSha256: String) {
+        if (!workspaceAccess.isPrimary()) return
         val pin = KnownHostPin(trustKey, algorithm, fingerprintSha256, System.currentTimeMillis())
         _state.update { s -> s.copy(knownHostPins = s.knownHostPins + (trustKey to pin)) }
-        viewModelScope.launch { storage.pinHostKey(pin) }
+        primaryScope.launch { storage.pinHostKey(pin) }
     }
 
     fun revokeHostPin(trustKey: String) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { s -> s.copy(knownHostPins = s.knownHostPins - trustKey) }
-        viewModelScope.launch { storage.deleteHostPin(trustKey) }
+        primaryScope.launch { storage.deleteHostPin(trustKey) }
     }
 
     // ---- Connection & Async TOFU Orchestration (Saved Hosts & Ephemeral Team Shared Hosts) ----
 
     fun beginConnectHost(host: HostProfile, openSftp: Boolean) {
+        if (!workspaceAccess.isPrimary()) return
         val jump = host.jumpHostId?.let { jId ->
             _state.value.hosts.firstOrNull { it.id == jId && it.id != host.id }
         }
@@ -505,6 +609,7 @@ class OrbitViewModel(
     }
 
     fun beginConnectTeamHost(teamHost: TeamSharedHost, openSftp: Boolean) {
+        if (!workspaceAccess.isPrimary()) return
         if (!teamHost.canConnectSsh) return
         _state.update {
             it.copy(
@@ -528,18 +633,21 @@ class OrbitViewModel(
     }
 
     private fun buildInteractiveTofuApproval(): HostKeyApproval = object : HostKeyApproval {
+        private val lease = workspaceAccess.lease()
+        private fun publish(update: (OrbitUiState) -> OrbitUiState) = workspaceAccess.commit(lease) { _state.update(update) }
         override suspend fun verify(
             host: String,
             port: Int,
             algorithm: String,
             fingerprintSha256: String,
         ): HostKeyDecision {
+            workspaceAccess.commit(lease) {}
             val trustKey = HostPolicy.canonicalTrustKey(host, port)
             return when (checkHostKey(trustKey, fingerprintSha256)) {
                 HostKeyTrustOutcome.MATCHED_PIN -> HostKeyDecision.ACCEPT
                 HostKeyTrustOutcome.KEY_CHANGED_BLOCKED -> {
                     val pinned = _state.value.knownHostPins[trustKey]?.fingerprintSha256.orEmpty()
-                    _state.update {
+                    publish {
                         it.copy(
                             keyChangedAlert = KeyChangedAlertState(
                                 host = host,
@@ -553,7 +661,7 @@ class OrbitViewModel(
                 }
                 HostKeyTrustOutcome.NEW_HOST_NEEDS_CONFIRMATION -> {
                     val deferred = CompletableDeferred<HostKeyDecision>()
-                    _state.update {
+                    publish {
                         it.copy(
                             tofuPrompt = PendingTofuState(
                                 host = host,
@@ -572,6 +680,8 @@ class OrbitViewModel(
     }
 
     private fun buildKeyboardInteractiveApproval(): KeyboardInteractiveApproval = object : KeyboardInteractiveApproval {
+        private val lease = workspaceAccess.lease()
+        private fun publish(update: (OrbitUiState) -> OrbitUiState) = workspaceAccess.commit(lease) { _state.update(update) }
         override suspend fun respond(
             host: String,
             name: String,
@@ -579,7 +689,7 @@ class OrbitViewModel(
             prompts: List<SshInteractivePromptItem>,
         ): List<String> {
             val deferred = CompletableDeferred<List<String>>()
-            _state.update {
+            publish {
                 it.copy(
                     interactivePrompt = PendingInteractivePromptState(
                         host = host,
@@ -621,6 +731,7 @@ class OrbitViewModel(
         fallbackErrorMessage: String,
         allowEmptyInteractive: Boolean = false,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         val req = _state.value.pendingConnect ?: return
         if (_state.value.connectBusy) return
         _state.update { it.copy(connectBusy = true, connectError = null) }
@@ -628,7 +739,7 @@ class OrbitViewModel(
         val mainChars = secretInput.toCharArray()
         val jumpChars = jumpSecretInput.toCharArray()
 
-        viewModelScope.launch {
+        primaryScope.launch {
             var mainCred: SshCredential? = null
             var jumpCred: SshCredential? = null
             try {
@@ -668,7 +779,7 @@ class OrbitViewModel(
                 }
                 val now = System.currentTimeMillis()
                 storage.markHostConnected(req.host.id, now)
-                _state.update { s ->
+                publishPrimary { s ->
                     s.copy(
                         hosts = s.hosts.map { if (it.id == req.host.id) it.copy(lastConnectedAt = now) else it },
                         connectBusy = false,
@@ -680,7 +791,8 @@ class OrbitViewModel(
                     )
                 }
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         connectBusy = false,
                         interactivePrompt = null,
@@ -701,6 +813,7 @@ class OrbitViewModel(
         reconnectedToast: String,
         fallbackErrorMessage: String,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.reconnectingSessionId != null || _state.value.connectBusy) return
         val live = sessions.value.firstOrNull { it.id == sessionId } ?: return
         val latestHost = _state.value.hosts.firstOrNull { it.id == live.host.id } ?: live.host
@@ -728,7 +841,7 @@ class OrbitViewModel(
         }
 
         _state.update { it.copy(reconnectingSessionId = sessionId) }
-        viewModelScope.launch {
+        primaryScope.launch {
             var mainCred: SshCredential? = null
             var jumpCred: SshCredential? = null
             try {
@@ -751,7 +864,7 @@ class OrbitViewModel(
                 )
                 val now = System.currentTimeMillis()
                 storage.markHostConnected(latestHost.id, now)
-                _state.update { s ->
+                publishPrimary { s ->
                     s.copy(
                         hosts = s.hosts.map { if (it.id == latestHost.id) it.copy(lastConnectedAt = now) else it },
                         reconnectingSessionId = null,
@@ -759,7 +872,8 @@ class OrbitViewModel(
                     )
                 }
             } catch (err: Throwable) {
-                _state.update { s ->
+                currentCoroutineContext().ensureActive()
+                publishPrimary { s ->
                     s.copy(
                         reconnectingSessionId = null,
                         interactivePrompt = null,
@@ -784,12 +898,13 @@ class OrbitViewModel(
         errorMessages: CloudErrorMessages,
         fallbackErrorMessage: String,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         val req = _state.value.pendingTeamConnect ?: return
         if (_state.value.connectBusy) return
         _state.update { it.copy(connectBusy = true, connectError = null) }
         val pwChars = accountPasswordInput.toCharArray()
 
-        viewModelScope.launch {
+        primaryScope.launch {
             var ephemeralCred: SshCredential? = null
             try {
                 val (resolvedUser, cred) = cloudEngine.openEphemeralTeamCredential(
@@ -812,7 +927,7 @@ class OrbitViewModel(
                     theme = _state.value.terminalTheme,
                     interactiveApproval = buildKeyboardInteractiveApproval(),
                 )
-                _state.update {
+                publishPrimary {
                     it.copy(
                         connectBusy = false,
                         pendingTeamConnect = null,
@@ -823,8 +938,9 @@ class OrbitViewModel(
                     )
                 }
             } catch (err: Throwable) {
+                currentCoroutineContext().ensureActive()
                 val mapped = mapCloudError(err, errorMessages) ?: err.message?.takeIf(String::isNotBlank) ?: fallbackErrorMessage
-                _state.update {
+                publishPrimary {
                     it.copy(
                         connectBusy = false,
                         connectError = mapped,
@@ -889,14 +1005,18 @@ class OrbitViewModel(
         signedInToast: String,
         errors: CloudErrorMessages,
     ) {
+        if (!workspaceAccess.isPrimary() || backgroundedAtElapsedMs != null) return
         if (_state.value.cloudBusy || _state.value.workspaceLocked || _state.value.alternateWorkspaceActive) return
+        val attempt = ++loginGeneration
         val pwChars = accountPassword.toCharArray()
-        _state.update { it.copy(cloudBusy = true) }
-        cloudLoginJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        _state.update { it.copy(cloudBusy = true, resumeBrowserLogin = false) }
+        cloudLoginJob = primaryScope.launch(workspaceAccess.beginLogin(), start = CoroutineStart.UNDISPATCHED) {
             try {
-                when (val res = cloudEngine.signIn(email, pwChars)) {
+                val res = cloudEngine.signIn(email, pwChars)
+                currentCoroutineContext().ensureActive()
+                when (res) {
                     is OrbitCloudSyncEngine.SignInResult.MfaRequired -> {
-                        _state.update {
+                        publishPrimary {
                             it.copy(
                                 cloudBusy = false,
                                 cloudMfaChallenge = PendingCloudMfaState(
@@ -908,7 +1028,7 @@ class OrbitViewModel(
                         }
                     }
                     is OrbitCloudSyncEngine.SignInResult.SignedIn -> {
-                        _state.update {
+                        publishPrimary {
                             it.copy(
                                 cloudBusy = false,
                                 cloudAccount = res.account,
@@ -919,10 +1039,11 @@ class OrbitViewModel(
                     }
                 }
             } catch (cancel: CancellationException) {
-                _state.update { it.copy(cloudBusy = false) }
+                if (loginGeneration == attempt) publishPrimary { it.copy(cloudBusy = false) }
                 throw cancel
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -940,17 +1061,19 @@ class OrbitViewModel(
         signedInToast: String,
         errors: CloudErrorMessages,
     ) {
+        if (!workspaceAccess.isPrimary() || backgroundedAtElapsedMs != null) return
+        val attempt = ++loginGeneration
         val mfa = _state.value.cloudMfaChallenge ?: return
         if (_state.value.cloudBusy || _state.value.workspaceLocked || _state.value.alternateWorkspaceActive) return
-        _state.update { it.copy(cloudBusy = true) }
-        cloudLoginJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        _state.update { it.copy(cloudBusy = true, resumeBrowserLogin = false) }
+        cloudLoginJob = primaryScope.launch(workspaceAccess.beginLogin(), start = CoroutineStart.UNDISPATCHED) {
             try {
                 val account = cloudEngine.verifyMfa(
                     challenge = mfa.challenge,
                     code = code,
                     useYubiOtp = useYubiOtp,
                 )
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         cloudAccount = account,
@@ -959,10 +1082,11 @@ class OrbitViewModel(
                     )
                 }
             } catch (cancel: CancellationException) {
-                _state.update { it.copy(cloudBusy = false) }
+                if (loginGeneration == attempt) publishPrimary { it.copy(cloudBusy = false) }
                 throw cancel
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -973,16 +1097,19 @@ class OrbitViewModel(
     }
 
     fun dismissCloudMfa() {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.cloudBusy) return
         _state.update { it.copy(cloudMfaChallenge = null) }
     }
 
     fun signOutOrbitCloud(signedOutToast: String) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.cloudBusy) return
+        cancelCloudVerification()
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        primaryScope.launch {
             runCatching { cloudEngine.signOut() }
-            _state.update {
+            publishPrimary {
                 it.copy(
                     cloudBusy = false,
                     cloudAccount = null,
@@ -1005,25 +1132,27 @@ class OrbitViewModel(
         doneMessageFmt: (Int, Int) -> String,
         errors: CloudErrorMessages,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.cloudBusy) return
         val masterChars = masterPasswordInput?.takeIf { it.isNotEmpty() }?.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        primaryScope.launch {
             try {
                 val summary = cloudEngine.syncPersonalVault(
                     masterPasswordChars = masterChars,
                     rememberMasterPassword = rememberMasterPassword,
                 )
                 reloadFromStorage()
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = doneMessageFmt(summary.hostCount, summary.keyCount),
                     )
                 }
             } catch (err: Throwable) {
+                currentCoroutineContext().ensureActive()
                 reloadFromStorage()
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -1041,18 +1170,21 @@ class OrbitViewModel(
         emptyTeamsToast: String,
         errors: CloudErrorMessages,
     ) {
+        if (!workspaceAccess.isPrimary() || backgroundedAtElapsedMs != null) return
         if (_state.value.cloudBusy || _state.value.workspaceLocked || _state.value.alternateWorkspaceActive) return
+        val attempt = ++loginGeneration
         val pwChars = accountPasswordInput.toCharArray()
-        _state.update { it.copy(cloudBusy = true) }
-        cloudLoginJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        _state.update { it.copy(cloudBusy = true, resumeBrowserLogin = false) }
+        cloudLoginJob = primaryScope.launch(workspaceAccess.beginLogin(), start = CoroutineStart.UNDISPATCHED) {
             try {
                 val summary = cloudEngine.unlockAndLoadTeams(pwChars)
+                currentCoroutineContext().ensureActive()
                 val toast = if (summary.teams.isEmpty()) {
                     emptyTeamsToast
                 } else {
                     loadedFmt(summary.teams.size, summary.sharedHosts.size)
                 }
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         teams = summary.teams,
@@ -1061,10 +1193,11 @@ class OrbitViewModel(
                     )
                 }
             } catch (cancel: CancellationException) {
-                _state.update { it.copy(cloudBusy = false) }
+                if (loginGeneration == attempt) publishPrimary { it.copy(cloudBusy = false) }
                 throw cancel
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -1077,19 +1210,21 @@ class OrbitViewModel(
     }
 
     fun loadCloudVersionHistory(errors: CloudErrorMessages) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.cloudHistoryLoading) return
         _state.update { it.copy(cloudHistoryLoading = true) }
-        viewModelScope.launch {
+        primaryScope.launch {
             try {
                 val list = cloudEngine.fetchBackupVersions()
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudHistoryLoading = false,
                         cloudHistoryVersions = list,
                     )
                 }
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         cloudHistoryLoading = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -1105,16 +1240,17 @@ class OrbitViewModel(
         restoredFmt: (Int) -> String,
         errors: CloudErrorMessages,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.cloudBusy) return
         val masterChars = masterPasswordInput?.takeIf { it.isNotEmpty() }?.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        primaryScope.launch {
             try {
                 val summary = cloudEngine.restoreBackupVersion(revision, masterChars)
                 val updatedHistory = runCatching { cloudEngine.fetchBackupVersions() }
                     .getOrDefault(_state.value.cloudHistoryVersions)
                 reloadFromStorage()
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         cloudHistoryVersions = updatedHistory,
@@ -1122,7 +1258,8 @@ class OrbitViewModel(
                     )
                 }
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -1139,20 +1276,22 @@ class OrbitViewModel(
         savedToast: String,
         errors: CloudErrorMessages,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.cloudBusy) return
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        primaryScope.launch {
             try {
                 cloudEngine.configureDuressCloudProtection(action)
                 reloadFromStorage()
-                _state.update {
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = savedToast,
                     )
                 }
             } catch (err: Throwable) {
-                _state.update {
+                currentCoroutineContext().ensureActive()
+                publishPrimary {
                     it.copy(
                         cloudBusy = false,
                         bannerMessage = mapCloudError(err, errors) ?: err.message,
@@ -1188,6 +1327,7 @@ class OrbitViewModel(
     }
 
     fun closeSession(sessionId: String) {
+        if (!workspaceAccess.isPrimary()) return
         val remainingNext = sessions.value.firstOrNull { it.id != sessionId }?.id
         sessionRepo.closeSession(sessionId)
         if (_state.value.activeSessionId == sessionId) {
@@ -1198,11 +1338,13 @@ class OrbitViewModel(
     fun toggleSftpMode() = _state.update { it.copy(activeSessionSftpMode = !it.activeSessionSftpMode) }
 
     fun toggleSftpShowHiddenFiles() {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { it.copy(sftpShowHiddenFiles = !it.sftpShowHiddenFiles) }
         persistCurrentPrefs()
     }
 
     fun sendSnippetToActiveSession(snippet: SnippetItem, noSessionMessage: String) {
+        if (!workspaceAccess.isPrimary()) return
         val targetId = _state.value.activeSessionId ?: sessions.value.firstOrNull()?.id
         if (targetId == null) {
             postBanner(noSessionMessage)
@@ -1212,34 +1354,40 @@ class OrbitViewModel(
         }
     }
 
-    suspend fun loadSftp(sessionId: String, path: String?) = sessionRepo.openOrRefreshSftp(sessionId, path)
-    suspend fun readSftpFile(sessionId: String, path: String) = sessionRepo.readSftpText(sessionId, path)
+    private suspend fun <T> primarySession(call: suspend () -> T): T {
+        val lease = workspaceAccess.lease()
+        val request = primaryScope.async(lease) { workspaceAccess.commit(currentCoroutineContext()) {}; call() }
+        return try { request.await() } finally { request.cancel() }
+    }
+
+    suspend fun loadSftp(sessionId: String, path: String?) = primarySession { sessionRepo.openOrRefreshSftp(sessionId, path) }
+    suspend fun readSftpFile(sessionId: String, path: String) = primarySession { sessionRepo.readSftpText(sessionId, path) }
     suspend fun saveSftpFile(sessionId: String, path: String, content: String) =
-        sessionRepo.saveSftpTextAtomic(sessionId, path, content)
+        primarySession { sessionRepo.saveSftpTextAtomic(sessionId, path, content) }
     suspend fun createSftpDir(sessionId: String, parentPath: String, name: String) =
-        sessionRepo.createSftpDir(sessionId, parentPath, name)
+        primarySession { sessionRepo.createSftpDir(sessionId, parentPath, name) }
     suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String) =
-        sessionRepo.renameSftpEntry(sessionId, oldPath, newName)
+        primarySession { sessionRepo.renameSftpEntry(sessionId, oldPath, newName) }
     suspend fun chmodSftpEntry(sessionId: String, path: String, octalMode: Int) =
-        sessionRepo.chmodSftpEntry(sessionId, path, octalMode)
+        primarySession { sessionRepo.chmodSftpEntry(sessionId, path, octalMode) }
     suspend fun deleteSftpEntry(sessionId: String, path: String) =
-        sessionRepo.deleteSftpEntry(sessionId, path)
+        primarySession { sessionRepo.deleteSftpEntry(sessionId, path) }
     suspend fun uploadSftpStream(
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
         openInput: () -> InputStream?,
-    ) = sessionRepo.uploadSftpStream(sessionId, remoteDirPath, fileName, totalBytes, openInput)
+    ) = primarySession { sessionRepo.uploadSftpStream(sessionId, remoteDirPath, fileName, totalBytes, openInput) }
     suspend fun downloadSftpStream(
         sessionId: String,
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
-    ) = sessionRepo.downloadSftpStream(sessionId, remoteFilePath, fileName, openOutput)
-    fun cancelSftpTransfer(sessionId: String) = sessionRepo.cancelSftpTransfer(sessionId)
+    ) = primarySession { sessionRepo.downloadSftpStream(sessionId, remoteFilePath, fileName, openOutput) }
+    fun cancelSftpTransfer(sessionId: String) { if (workspaceAccess.isPrimary()) sessionRepo.cancelSftpTransfer(sessionId) }
     suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> =
-        sessionRepo.probeServerStats(sessionId)
+        primarySession { sessionRepo.probeServerStats(sessionId) }
 
     // ---- Vault: Keys, Passwords, Snippets, Port Forwarding (-L / -D / -R) ----
 
@@ -1258,9 +1406,10 @@ class OrbitViewModel(
         customName: String,
         successMessage: String,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         if (_state.value.generatingKey) return
         _state.update { it.copy(generatingKey = true) }
-        viewModelScope.launch {
+        primaryScope.launch {
             runCatching {
                 val index = _state.value.keys.size + 1
                 val finalName = customName.trim().ifEmpty { "android-${algorithm.id}-$index" }
@@ -1273,7 +1422,7 @@ class OrbitViewModel(
                     gen.metadata
                 }
             }.onSuccess { meta ->
-                _state.update { s ->
+                publishPrimary { s ->
                     s.copy(
                         keys = listOf(meta) + s.keys,
                         generatingKey = false,
@@ -1281,15 +1430,17 @@ class OrbitViewModel(
                     )
                 }
             }.onFailure { err ->
-                _state.update { s -> s.copy(generatingKey = false, bannerMessage = err.message) }
+                currentCoroutineContext().ensureActive()
+                publishPrimary { s -> s.copy(generatingKey = false, bannerMessage = err.message) }
             }
         }
     }
 
     fun importPrivateKey(name: String, pemText: String, passphraseText: String, successMessage: String) {
+        if (!workspaceAccess.isPrimary()) return
         val pemChars = pemText.trim().toCharArray()
         val passChars = passphraseText.toCharArray()
-        viewModelScope.launch {
+        primaryScope.launch {
             val pemBytes = charsToUtf8Bytes(pemChars)
             val passBytes = if (passChars.isNotEmpty()) charsToUtf8Bytes(passChars) else null
             pemChars.fill('\u0000')
@@ -1301,11 +1452,12 @@ class OrbitViewModel(
                     passphraseUtf8 = passBytes,
                 )
                 storage.saveKey(meta, pemBytes)
-                _state.update { s ->
+                publishPrimary { s ->
                     s.copy(keys = listOf(meta) + s.keys, bannerMessage = successMessage)
                 }
             } catch (err: Throwable) {
-                _state.update { it.copy(bannerMessage = err.message) }
+                currentCoroutineContext().ensureActive()
+                publishPrimary { it.copy(bannerMessage = err.message) }
             } finally {
                 pemBytes.fill(0)
                 passBytes?.fill(0)
@@ -1314,19 +1466,21 @@ class OrbitViewModel(
     }
 
     fun deleteKey(keyId: String) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { s ->
             s.copy(
                 keys = s.keys.filterNot { it.id == keyId },
                 hosts = s.hosts.map { if (it.authKeyId == keyId) it.copy(authKeyId = null) else it },
             )
         }
-        viewModelScope.launch { storage.deleteKey(keyId) }
+        primaryScope.launch { storage.deleteKey(keyId) }
     }
 
     fun savePasswordCredential(label: String, username: String, rawPassword: String, successMessage: String) {
+        if (!workspaceAccess.isPrimary()) return
         val chars = rawPassword.toCharArray()
         if (chars.isEmpty()) return
-        viewModelScope.launch {
+        primaryScope.launch {
             val bytes = charsToUtf8Bytes(chars)
             chars.fill('\u0000')
             try {
@@ -1337,7 +1491,7 @@ class OrbitViewModel(
                     updatedAtEpochMs = System.currentTimeMillis(),
                 )
                 storage.savePassword(meta, bytes)
-                _state.update { s ->
+                publishPrimary { s ->
                     s.copy(passwords = listOf(meta) + s.passwords, bannerMessage = successMessage)
                 }
             } finally {
@@ -1347,16 +1501,18 @@ class OrbitViewModel(
     }
 
     fun deletePasswordCredential(passwordId: String) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { s ->
             s.copy(
                 passwords = s.passwords.filterNot { it.id == passwordId },
                 hosts = s.hosts.map { if (it.authPasswordId == passwordId) it.copy(authPasswordId = null) else it },
             )
         }
-        viewModelScope.launch { storage.deletePassword(passwordId) }
+        primaryScope.launch { storage.deletePassword(passwordId) }
     }
 
     fun addSnippet(title: String, category: String, command: String) {
+        if (!workspaceAccess.isPrimary()) return
         val cleanCmd = command.trim()
         if (cleanCmd.isEmpty()) return
         val item = SnippetItem(
@@ -1366,12 +1522,13 @@ class OrbitViewModel(
             command = cleanCmd,
         )
         _state.update { s -> s.copy(snippets = s.snippets + item) }
-        viewModelScope.launch { storage.upsertSnippet(item) }
+        primaryScope.launch { storage.upsertSnippet(item) }
     }
 
     fun deleteSnippet(snippetId: String) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { s -> s.copy(snippets = s.snippets.filterNot { it.id == snippetId }) }
-        viewModelScope.launch { storage.deleteSnippet(snippetId) }
+        primaryScope.launch { storage.deleteSnippet(snippetId) }
     }
 
     fun addLocalForwardRule(
@@ -1382,6 +1539,7 @@ class OrbitViewModel(
         remoteHost: String,
         remotePort: Int,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         addForwardRule(
             type = PortForwardType.LOCAL,
             name = name,
@@ -1402,6 +1560,7 @@ class OrbitViewModel(
         remoteHost: String,
         remotePort: Int,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         val normRemoteHost = if (type == PortForwardType.DYNAMIC) "127.0.0.1" else remoteHost.trim()
         val normRemotePort = if (type == PortForwardType.DYNAMIC) 1080 else remotePort
         if (!HostPolicy.isValidForward(type, bindHost, localPort, normRemoteHost, normRemotePort)) return
@@ -1416,13 +1575,14 @@ class OrbitViewModel(
             type = type,
         )
         _state.update { s -> s.copy(forwards = listOf(rule) + s.forwards) }
-        viewModelScope.launch { storage.upsertForward(rule) }
+        primaryScope.launch { storage.upsertForward(rule) }
     }
 
     fun deleteForwardRule(ruleId: String) {
+        if (!workspaceAccess.isPrimary()) return
         sessionRepo.stopLocalForward(ruleId)
         _state.update { s -> s.copy(forwards = s.forwards.filterNot { it.id == ruleId }) }
-        viewModelScope.launch { storage.deleteForward(ruleId) }
+        primaryScope.launch { storage.deleteForward(ruleId) }
     }
 
     fun toggleForward(
@@ -1430,17 +1590,19 @@ class OrbitViewModel(
         needSessionMessageFmt: (String) -> String,
         startedMessageFmt: (Int) -> String,
     ) {
+        if (!workspaceAccess.isPrimary()) return
         if (activeForwards.value.containsKey(rule.id)) {
             sessionRepo.stopLocalForward(rule.id)
             return
         }
         val hostName = _state.value.hosts.firstOrNull { it.id == rule.hostId }?.name ?: rule.hostId
-        viewModelScope.launch {
+        primaryScope.launch {
             sessionRepo.startLocalForward(rule)
                 .onSuccess { boundPort ->
                     postBanner(startedMessageFmt(boundPort))
                 }
                 .onFailure { err ->
+                currentCoroutineContext().ensureActive()
                     val msg = if (err.message == "NO_ACTIVE_SESSION_FOR_HOST") {
                         needSessionMessageFmt(hostName)
                     } else {
@@ -1454,12 +1616,14 @@ class OrbitViewModel(
     // ---- Preferences, App Lock, Biometric & Duress Workspace ----
 
     fun setTerminalTheme(theme: TerminalThemeId) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { it.copy(terminalTheme = theme) }
         sessionRepo.applyThemeToAll(theme)
         persistCurrentPrefs()
     }
 
     fun adjustFontSize(delta: Int) {
+        if (!workspaceAccess.isPrimary()) return
         _state.update { s ->
             s.copy(terminalFontSizeSp = (s.terminalFontSizeSp + delta).coerceIn(10, 22))
         }
@@ -1467,28 +1631,32 @@ class OrbitViewModel(
     }
 
     fun setBiometricEnabled(enabled: Boolean, unavailableMessage: String, deviceCanAuthenticate: Boolean) {
+        if (!workspaceAccess.isPrimary()) return
         if (enabled && (!_state.value.hasPrimaryLockPassword || !deviceCanAuthenticate)) {
             postBanner(unavailableMessage)
             return
         }
+        primaryBiometric = enabled
         _state.update { it.copy(biometricEnabled = enabled) }
         persistCurrentPrefs()
     }
 
     fun configurePrimaryLockPassword(rawPassword: String, minCharsMessage: String, savedMessage: String) {
+        if (!workspaceAccess.isPrimary()) return
         val chars = rawPassword.toCharArray()
         if (chars.size < AppLockVerifier.MIN_PASSWORD_CHARS) {
             chars.fill('\u0000')
             postBanner(minCharsMessage)
             return
         }
-        viewModelScope.launch {
+        primaryScope.launch {
             try {
                 storage.setPrimaryLockPassword(chars)
-                _state.update {
+                publishPrimary {
                     it.copy(hasPrimaryLockPassword = true, bannerMessage = savedMessage)
                 }
             } catch (err: Throwable) {
+                currentCoroutineContext().ensureActive()
                 postBanner(err.message ?: minCharsMessage)
             } finally {
                 chars.fill('\u0000')
@@ -1497,9 +1665,10 @@ class OrbitViewModel(
     }
 
     fun disableAppLock(clearedMessage: String) {
-        viewModelScope.launch {
+        if (!workspaceAccess.isPrimary()) return
+        primaryScope.launch {
             storage.clearAllLockPasswords()
-            _state.update {
+            publishPrimary {
                 it.copy(
                     hasPrimaryLockPassword = false,
                     hasDuressPassword = false,
@@ -1513,19 +1682,21 @@ class OrbitViewModel(
     }
 
     fun configureDuressPassword(rawPassword: String, minCharsMessage: String, savedMessage: String) {
+        if (!workspaceAccess.isPrimary()) return
         val chars = rawPassword.toCharArray()
         if (chars.size < AppLockVerifier.MIN_PASSWORD_CHARS) {
             chars.fill('\u0000')
             postBanner(minCharsMessage)
             return
         }
-        viewModelScope.launch {
+        primaryScope.launch {
             try {
                 storage.setDuressPassword(chars)
-                _state.update {
+                publishPrimary {
                     it.copy(hasDuressPassword = true, bannerMessage = savedMessage)
                 }
             } catch (err: Throwable) {
+                currentCoroutineContext().ensureActive()
                 postBanner(err.message ?: minCharsMessage)
             } finally {
                 chars.fill('\u0000')
@@ -1534,9 +1705,10 @@ class OrbitViewModel(
     }
 
     fun removeDuressPassword(clearedMessage: String) {
-        viewModelScope.launch {
+        if (!workspaceAccess.isPrimary()) return
+        primaryScope.launch {
             storage.clearDuressPassword()
-            _state.update { it.copy(hasDuressPassword = false, bannerMessage = clearedMessage) }
+            publishPrimary { it.copy(hasDuressPassword = false, bannerMessage = clearedMessage) }
         }
     }
 
@@ -1545,68 +1717,66 @@ class OrbitViewModel(
             if (missingPasswordMessage != null) postBanner(missingPasswordMessage)
             return
         }
-        cancelCloudVerification()
+        closeWorkspace(locked = true, preserveResume = false)
+    }
+
+    private fun closeWorkspace(locked: Boolean, preserveResume: Boolean) {
+        workspaceAccess.transition(false, toDuress = !locked)
+        operations.cancel()
+        operations = SupervisorJob(viewModelScope.coroutineContext[Job])
+        invalidateLogin(preserveResume)
         cloudEngine.clearUnlockedTeams()
-        _state.update {
-            it.copy(
-                cloudMfaChallenge = null,
-                workspaceLocked = true,
-                pendingConnect = null,
-                pendingTeamConnect = null,
-                teamSharedHosts = emptyList(),
-                connectError = null,
-            )
-        }
+        val old = _state.value
+        old.tofuPrompt?.decision?.cancel()
+        old.interactivePrompt?.response?.cancel()
+        _state.value = OrbitUiState(vaultLoaded = true, workspaceLocked = locked,
+            alternateWorkspaceActive = !locked, hasPrimaryLockPassword = old.hasPrimaryLockPassword,
+            biometricEnabled = locked && primaryBiometric, autoLockTimeoutSeconds = old.autoLockTimeoutSeconds,
+            coreVersion = old.coreVersion)
     }
 
     fun unlockWithPassword(attempt: String, onInvalid: () -> Unit) {
+        if (!_state.value.workspaceLocked) return
+        val generation = workspaceAccess.generation()
         val chars = attempt.toCharArray()
-        if (chars.isEmpty()) {
-            onInvalid()
-            return
-        }
+        if (chars.isEmpty()) { onInvalid(); return }
         viewModelScope.launch {
-            val outcome = try {
-                storage.verifyUnlockPassword(chars)
-            } finally {
-                chars.fill('\u0000')
-            }
+            val outcome = try { storage.verifyUnlockPassword(chars) } finally { chars.fill('\u0000') }
+            if (workspaceAccess.generation() != generation || !_state.value.workspaceLocked ||
+                backgroundedAtElapsedMs != null) return@launch
             when (outcome) {
-                UnlockMatch.PRIMARY -> unlockWithPrimary()
+                UnlockMatch.PRIMARY -> unlockWithPrimary(generation)
                 UnlockMatch.DURESS -> enterDuressWorkspace()
                 UnlockMatch.INVALID -> onInvalid()
             }
         }
     }
 
-    fun unlockWithPrimary() {
-        _state.update { it.copy(workspaceLocked = false, alternateWorkspaceActive = false) }
+    fun unlockWithBiometric(expectedGeneration: Long) {
+        if (primaryBiometric) unlockWithPrimary(expectedGeneration)
     }
 
-    fun enterDuressWorkspace() {
-        cancelCloudVerification()
+    private fun unlockWithPrimary(expectedGeneration: Long) {
+        if (!_state.value.workspaceLocked || workspaceAccess.generation() != expectedGeneration ||
+            backgroundedAtElapsedMs != null) return
+        workspaceAccess.transition(true)
+        val epoch = workspaceAccess.generation()
+        val resume = resumeSlot.hasDetached()
+        primaryScope.launch {
+            try {
+                reloadFromStorage()
+                if (resume) publishPrimary { it.copy(currentTab = MainTab.SETTINGS, resumeBrowserLogin = true) }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { if (workspaceAccess.generation() == epoch) closeWorkspace(true, false) }
+        }
+    }
+
+    internal fun enterDuressWorkspace() {
+        closeWorkspace(locked = false, preserveResume = false)
         sessionRepo.disconnectAll()
-        cloudEngine.clearUnlockedTeams()
-        _state.update {
-            it.copy(
-                workspaceLocked = false,
-                alternateWorkspaceActive = true,
-                cloudMfaChallenge = null,
-                activeSessionId = null,
-                activeSessionSftpMode = false,
-                reconnectingSessionId = null,
-                pendingConnect = null,
-                pendingTeamConnect = null,
-                teamSharedHosts = emptyList(),
-                tofuPrompt = null,
-                interactivePrompt = null,
-                keyChangedAlert = null,
-                currentTab = MainTab.HOSTS,
-            )
-        }
-        viewModelScope.launch {
-            cloudEngine.activateDuressProtectionIfConfigured()
-        }
+        // This pre-authorized, narrowly scoped protection ticket is the only intentional
+        // exception; its activation uses no primary bearer token, vault snapshot or account.
+        viewModelScope.launch(workspaceAccess.duressLease()) { cloudEngine.activateDuressProtectionIfConfigured() }
     }
 
     private fun persistCurrentPrefs() {
@@ -1618,7 +1788,7 @@ class OrbitViewModel(
             autoLockTimeoutSeconds = s.autoLockTimeoutSeconds,
             sftpShowHiddenFiles = s.sftpShowHiddenFiles,
         )
-        viewModelScope.launch { storage.savePreferences(prefs) }
+        if (workspaceAccess.isPrimary()) primaryScope.launch { storage.savePreferences(prefs) }
     }
 
     companion object {
@@ -1638,8 +1808,10 @@ class OrbitViewModel(
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 val appCtx = context.applicationContext
+                val access = WorkspaceAccess()
                 return OrbitViewModel(
-                    storage = SqliteVaultStorage(appCtx),
+                    workspaceAccess = access,
+                    storage = SqliteVaultStorage(appCtx, workspaceAccess = access),
                     sessionRepo = AndroidSessionRepository(appCtx),
                     coreBridge = OrbitCoreBridge(),
                 ) as T

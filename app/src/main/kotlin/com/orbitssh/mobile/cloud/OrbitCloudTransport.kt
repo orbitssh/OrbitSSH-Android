@@ -6,6 +6,10 @@ import com.orbitssh.core.model.OrbitTeamSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -28,6 +32,7 @@ enum class OrbitCloudErrorCode {
 class OrbitCloudException(
     val code: OrbitCloudErrorCode,
     override val message: String,
+    val transientAvailability: Boolean = false,
 ) : Exception(message)
 
 sealed interface OrbitLoginOutcome {
@@ -628,6 +633,7 @@ class HttpsOrbitCloudTransport(
             else -> throw OrbitCloudException(
                 OrbitCloudErrorCode.NETWORK_OR_SERVER,
                 "Orbit Cloud returned HTTP $status",
+                transientAvailability = status in setOf(502, 503, 504),
             )
         }
     }
@@ -676,48 +682,52 @@ class HttpsOrbitCloudTransport(
                 setRequestProperty(k, v)
             }
         }
-        try {
-            if (bodyBytes != null) {
-                conn.doOutput = true
-                conn.setFixedLengthStreamingMode(bodyBytes.size)
-                conn.outputStream.use { out ->
-                    out.write(bodyBytes)
-                    out.flush()
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext, Runnable { runCatching { conn.disconnect() } })
+            }
+            try {
+                if (!cont.isActive) return@suspendCancellableCoroutine
+                if (bodyBytes != null) {
+                    conn.doOutput = true
+                    conn.setFixedLengthStreamingMode(bodyBytes.size)
+                    conn.outputStream.use { out ->
+                        out.write(bodyBytes)
+                        out.flush()
+                    }
                 }
-            }
-            val status = conn.responseCode
-            val responseHeaders = linkedMapOf<String, String>()
-            for ((k, vals) in conn.headerFields) {
-                if (k != null && !vals.isNullOrEmpty()) {
-                    responseHeaders[k.lowercase()] = vals.last()
+                val status = conn.responseCode
+                val responseHeaders = linkedMapOf<String, String>()
+                for ((k, vals) in conn.headerFields) {
+                    if (k != null && !vals.isNullOrEmpty()) {
+                        responseHeaders[k.lowercase()] = vals.last()
+                    }
                 }
+                val stream: InputStream? = if (status in 200..399) {
+                    runCatching { conn.inputStream }.getOrNull()
+                } else {
+                    conn.errorStream
+                }
+                val bodyText = if (method == "HEAD" || stream == null) {
+                    ""
+                } else {
+                    stream.use { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }
+                }
+                cont.resume(RawHttpResponse(status, responseHeaders, bodyText))
+            } catch (oce: OrbitCloudException) {
+                cont.resumeWithException(oce)
+            } catch (cancel: CancellationException) {
+                cont.cancel(cancel)
+            } catch (t: Exception) {
+                cont.resumeWithException(OrbitCloudException(
+                    OrbitCloudErrorCode.NETWORK_OR_SERVER,
+                    t.message ?: "Network error",
+                    transientAvailability = t is java.net.SocketTimeoutException || t is java.net.ConnectException ||
+                        t is java.net.UnknownHostException || t is java.net.NoRouteToHostException,
+                ))
+            } finally {
+                conn.disconnect()
             }
-            val stream: InputStream? = if (status in 200..399) {
-                runCatching { conn.inputStream }.getOrNull()
-            } else {
-                conn.errorStream
-            }
-            val bodyText = if (method == "HEAD" || stream == null) {
-                ""
-            } else {
-                stream.use { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }
-            }
-            RawHttpResponse(
-                status = status,
-                headersLower = responseHeaders,
-                bodyText = bodyText,
-            )
-        } catch (oce: OrbitCloudException) {
-            throw oce
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (t: Exception) {
-            throw OrbitCloudException(
-                OrbitCloudErrorCode.NETWORK_OR_SERVER,
-                t.message ?: "Network error",
-            )
-        } finally {
-            conn.disconnect()
         }
     }
 

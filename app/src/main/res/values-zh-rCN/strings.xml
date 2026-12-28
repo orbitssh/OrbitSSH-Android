@@ -284,4 +284,5 @@
     <string name="cloud_captcha_checking">正在查询…</string>
     <string name="cloud_captcha_continue">继续登录</string>
     <string name="cloud_captcha_expired">验证已失效或不可用，请重新登录。</string>
+    <string name="cloud_resume_after_lock">可继续刚才的浏览器验证。请重新输入同一账户的凭据，再点继续。锁屏期间未保留密码。</string>
 </resources>

@@ -56,18 +56,28 @@ internal class CloudBrowserInteraction(private val now: () -> Long = System::cur
     }
 
     fun check() {
-        if (current.value?.stage in setOf(VerificationStage.AWAITING_USER, VerificationStage.NOT_READY, VerificationStage.CHECK_FAILED)) {
-            signals?.trySend(Unit)
+        val p = current.value ?: return
+        if (p.stage in setOf(VerificationStage.AWAITING_USER, VerificationStage.NOT_READY, VerificationStage.CHECK_FAILED)) {
+            // Transition synchronously: onStop may follow the Continue tap before its coroutine runs.
+            current.value = p.copy(stage = VerificationStage.CHECKING)
+            if (signals?.trySend(Unit)?.isSuccess != true && current.value?.stage == VerificationStage.CHECKING) current.value = p
         }
     }
 
-    suspend fun awaitApproval(challenge: CloudLoginChallenge, poll: suspend () -> Boolean) {
+    fun abort() {
+        val channel = signals
+        signals = null
+        current.value = null
+        channel?.cancel()
+    }
+
+    suspend fun awaitApproval(challenge: CloudLoginChallenge, browserAlreadyOpened: Boolean = false, poll: suspend () -> Boolean) {
         val channel = Channel<Unit>(Channel.RENDEZVOUS)
         check(signals == null) { "Another verification is active" }
         signals = channel
         val url = challenge.browserUrl
         try {
-            current.value = CloudBrowserPrompt(url, VerificationStage.OPEN_BROWSER)
+            current.value = CloudBrowserPrompt(url, if (browserAlreadyOpened) VerificationStage.AWAITING_USER else VerificationStage.OPEN_BROWSER)
             val ready = withTimeoutOrNull((challenge.expiresAt - now()).coerceIn(0, CloudLoginChallenge.TTL_MS)) {
                 while (true) {
                     channel.receive()
@@ -91,8 +101,10 @@ internal class CloudBrowserInteraction(private val now: () -> Long = System::cur
                 OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification expired; sign in again",
             )
         } finally {
-            signals = null
-            current.value = null
+            if (signals === channel) {
+                signals = null
+                current.value = null
+            }
             channel.cancel()
         }
     }
@@ -125,9 +137,44 @@ internal suspend fun <T> optionalLoginProfile(read: suspend () -> T): T? {
         read()
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
+    } catch (e: OrbitCloudException) {
+        if (e.code != OrbitCloudErrorCode.NETWORK_OR_SERVER || !e.transientAvailability) throw e
         null
     }
     currentCoroutineContext().ensureActive()
     return value
+}
+
+// Only this bounded, in-memory proof may survive automatic lock during an explicitly opened
+// browser round trip. Store neither an account identifier nor a password/derived auth key.
+class BrowserResume(private val now: () -> Long = System::currentTimeMillis) {
+    private data class Entry(val binding: ByteArray, val challenge: CloudLoginChallenge)
+    private var waiting: Entry? = null
+    private var detached: Entry? = null
+    private var resumed: CloudLoginChallenge? = null
+    @Synchronized fun previouslyOpened(challenge: CloudLoginChallenge) = resumed === challenge
+    private val bindingSalt = ByteArray(32).also(java.security.SecureRandom()::nextBytes)
+    private fun binding(email: String, purpose: String): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").apply { update(bindingSalt) }
+            .digest((purpose + "\u0000" + email).toByteArray())
+    @Synchronized fun waiting(email: String, purpose: String, challenge: CloudLoginChallenge) {
+        waiting = Entry(binding(email, purpose), challenge)
+    }
+    @Synchronized fun detach() { detached = waiting?.takeIf { it.challenge.expiresAt > now() }; waiting = null }
+    @Synchronized fun hasDetached(): Boolean {
+        if ((detached?.challenge?.expiresAt ?: 0L) <= now()) detached = null
+        return detached != null
+    }
+    @Synchronized fun remainingMs() = ((detached?.challenge?.expiresAt ?: 0L) - now()).coerceIn(0, CloudLoginChallenge.TTL_MS)
+    @Synchronized fun take(email: String, purpose: String): CloudLoginChallenge? {
+        if (!hasDetached()) return null
+        val entry = detached
+        detached = null
+        return entry?.takeIf { java.security.MessageDigest.isEqual(it.binding, binding(email, purpose)) }?.challenge.also { resumed = it }
+    }
+    @Synchronized fun finish(challenge: CloudLoginChallenge) {
+        if (waiting?.challenge === challenge) waiting = null
+        if (resumed === challenge) resumed = null
+    }
+    @Synchronized fun clear() { waiting = null; detached = null; resumed = null }
 }

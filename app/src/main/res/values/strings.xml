@@ -284,4 +284,5 @@
     <string name="cloud_captcha_checking">Checking…</string>
     <string name="cloud_captcha_continue">Continue sign-in</string>
     <string name="cloud_captcha_expired">Verification is unavailable or expired. Start sign-in again.</string>
+    <string name="cloud_resume_after_lock">Browser verification can continue. Enter the same credentials again, then tap Continue. No password was kept while locked.</string>
 </resources>

@@ -49,7 +49,12 @@ data class NewSyncedPasswordRecord(
     val passwordUtf8: ByteArray,
 )
 
+data class LockSettings(val enabled: Boolean, val biometric: Boolean, val timeoutSeconds: Int)
+
 interface VaultStorage {
+    /** Only lock-screen metadata; production must not open a real vault snapshot for this. */
+    suspend fun loadLockSettings(): LockSettings
+
     suspend fun loadSnapshot(): VaultSnapshot
 
     suspend fun upsertHost(host: HostProfile)
@@ -118,6 +123,7 @@ class SqliteVaultStorage(
     context: Context,
     private val cipher: SecretCipher = AndroidKeystoreSecretCipher(),
     private val pbkdf2Iterations: Int = AppLockVerifier.DEFAULT_ITERATIONS,
+    private val workspaceAccess: WorkspaceAccess,
 ) : VaultStorage {
 
     private val mutex = Mutex()
@@ -263,8 +269,31 @@ class SqliteVaultStorage(
         }
     }
 
-    override suspend fun loadSnapshot(): VaultSnapshot = withContext(Dispatchers.IO) {
+
+    private suspend fun <T> primaryIo(block: () -> T): T {
+        val context = kotlin.coroutines.coroutineContext
+        return mutex.withLock { workspaceAccess.commit(context, block) }
+    }
+
+    override suspend fun loadLockSettings(): LockSettings = withContext(Dispatchers.IO) {
         mutex.withLock {
+            val db = helper.readableDatabase
+            var enabled = false
+            var biometric = false
+            var timeout = 60
+            db.rawQuery("SELECT k, CASE WHEN k = ? THEN NULL ELSE v_text END FROM kv_settings WHERE k IN (?, ?, ?)",
+                arrayOf(KEY_LOCK_PRIMARY, KEY_LOCK_PRIMARY, KEY_BIOMETRIC, KEY_AUTOLOCK_SECS)).use { cursor ->
+                while (cursor.moveToNext()) when (cursor.getString(0)) {
+                    KEY_LOCK_PRIMARY -> enabled = true // Even a corrupt verifier row must not unlock the vault.
+                    KEY_BIOMETRIC -> biometric = cursor.getString(1) == "1"
+                    KEY_AUTOLOCK_SECS -> timeout = cursor.getString(1)?.toIntOrNull()?.coerceAtLeast(0) ?: 60
+                }
+            }
+            LockSettings(enabled, biometric, timeout)
+        }
+    }
+    override suspend fun loadSnapshot(): VaultSnapshot = withContext(Dispatchers.IO) {
+        primaryIo {
             val db = helper.writableDatabase
             val deviceId = ensureDeviceIdLocked(db)
 
@@ -465,7 +494,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun upsertHost(host: HostProfile) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.insertWithOnConflict(
                 "hosts",
                 null,
@@ -477,7 +506,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun deleteHost(hostId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.delete("hosts", "id = ?", arrayOf(hostId))
             db.delete("host_totp", "host_id = ?", arrayOf(hostId))
@@ -491,7 +520,7 @@ class SqliteVaultStorage(
     override suspend fun saveHostTotpUri(hostId: String, totpUriUtf8: ByteArray) = withContext(Dispatchers.IO) {
         val aad = "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8)
         val encrypted = cipher.encrypt(totpUriUtf8, aad)
-        mutex.withLock {
+        primaryIo {
             val cv = ContentValues().apply {
                 put("host_id", hostId)
                 put("encrypted_totp_uri", encrypted)
@@ -502,8 +531,8 @@ class SqliteVaultStorage(
     }
 
     override suspend fun readHostTotpUriUtf8(hostId: String): ByteArray? = withContext(Dispatchers.IO) {
-        val blob = mutex.withLock {
-            helper.readableDatabase.query(
+        primaryIo {
+            val blob = helper.readableDatabase.query(
                 "host_totp",
                 arrayOf("encrypted_totp_uri"),
                 "host_id = ?",
@@ -513,20 +542,20 @@ class SqliteVaultStorage(
                 null,
             ).use { c ->
                 if (c.moveToFirst()) c.getBlob(0) else null
-            }
-        } ?: return@withContext null
-        cipher.decrypt(blob, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+            } ?: return@primaryIo null
+            cipher.decrypt(blob, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+        }
     }
 
     override suspend fun clearHostTotpUri(hostId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.delete("host_totp", "host_id = ?", arrayOf(hostId))
             Unit
         }
     }
 
     override suspend fun markHostConnected(hostId: String, timestampMs: Long) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val cv = ContentValues().apply { put("last_connected_at", timestampMs) }
             helper.writableDatabase.update("hosts", cv, "id = ?", arrayOf(hostId))
             Unit
@@ -534,7 +563,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun pinHostKey(pin: KnownHostPin) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.insertWithOnConflict(
                 "known_host_pins",
                 null,
@@ -546,7 +575,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun deleteHostPin(trustKey: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.delete("known_host_pins", "trust_key = ?", arrayOf(trustKey))
             Unit
         }
@@ -555,7 +584,7 @@ class SqliteVaultStorage(
     override suspend fun saveKey(metadata: KeychainKey, privateKeyUtf8: ByteArray) = withContext(Dispatchers.IO) {
         val aad = "ssh_key:${metadata.id}".toByteArray(StandardCharsets.UTF_8)
         val encrypted = cipher.encrypt(privateKeyUtf8, aad)
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.insertWithOnConflict(
                 "ssh_keys",
                 null,
@@ -567,8 +596,8 @@ class SqliteVaultStorage(
     }
 
     override suspend fun readPrivateKeyUtf8(keyId: String): ByteArray? = withContext(Dispatchers.IO) {
-        val blob = mutex.withLock {
-            helper.readableDatabase.query(
+        primaryIo {
+            val blob = helper.readableDatabase.query(
                 "ssh_keys",
                 arrayOf("encrypted_private_key"),
                 "id = ?",
@@ -578,14 +607,14 @@ class SqliteVaultStorage(
                 null,
             ).use { c ->
                 if (c.moveToFirst()) c.getBlob(0) else null
-            }
-        } ?: return@withContext null
-        val aad = "ssh_key:$keyId".toByteArray(StandardCharsets.UTF_8)
-        cipher.decrypt(blob, aad)
+            } ?: return@primaryIo null
+            val aad = "ssh_key:$keyId".toByteArray(StandardCharsets.UTF_8)
+            cipher.decrypt(blob, aad)
+        }
     }
 
     override suspend fun deleteKey(keyId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.delete("ssh_keys", "id = ?", arrayOf(keyId))
             val clearKey = ContentValues().apply { putNull("auth_key_id") }
@@ -597,7 +626,7 @@ class SqliteVaultStorage(
     override suspend fun savePassword(metadata: KeychainPassword, passwordUtf8: ByteArray) = withContext(Dispatchers.IO) {
         val aad = "ssh_pwd:${metadata.id}".toByteArray(StandardCharsets.UTF_8)
         val encrypted = cipher.encrypt(passwordUtf8, aad)
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.insertWithOnConflict(
                 "ssh_passwords",
                 null,
@@ -609,8 +638,8 @@ class SqliteVaultStorage(
     }
 
     override suspend fun readPasswordUtf8(passwordId: String): ByteArray? = withContext(Dispatchers.IO) {
-        val blob = mutex.withLock {
-            helper.readableDatabase.query(
+        primaryIo {
+            val blob = helper.readableDatabase.query(
                 "ssh_passwords",
                 arrayOf("encrypted_password"),
                 "id = ?",
@@ -620,14 +649,14 @@ class SqliteVaultStorage(
                 null,
             ).use { c ->
                 if (c.moveToFirst()) c.getBlob(0) else null
-            }
-        } ?: return@withContext null
-        val aad = "ssh_pwd:$passwordId".toByteArray(StandardCharsets.UTF_8)
-        cipher.decrypt(blob, aad)
+            } ?: return@primaryIo null
+            val aad = "ssh_pwd:$passwordId".toByteArray(StandardCharsets.UTF_8)
+            cipher.decrypt(blob, aad)
+        }
     }
 
     override suspend fun deletePassword(passwordId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.delete("ssh_passwords", "id = ?", arrayOf(passwordId))
             val clearPwd = ContentValues().apply { putNull("auth_password_id") }
@@ -637,7 +666,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun upsertSnippet(snippet: SnippetItem) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.insertWithOnConflict(
                 "snippets",
                 null,
@@ -649,14 +678,14 @@ class SqliteVaultStorage(
     }
 
     override suspend fun deleteSnippet(snippetId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.delete("snippets", "id = ?", arrayOf(snippetId))
             Unit
         }
     }
 
     override suspend fun upsertForward(rule: PortForwardRule) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.insertWithOnConflict(
                 "port_forwards",
                 null,
@@ -668,14 +697,14 @@ class SqliteVaultStorage(
     }
 
     override suspend fun deleteForward(ruleId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.delete("port_forwards", "id = ?", arrayOf(ruleId))
             Unit
         }
     }
 
     override suspend fun savePreferences(prefs: AppPreferences) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.beginTransaction()
             try {
@@ -694,7 +723,7 @@ class SqliteVaultStorage(
     override suspend fun setPrimaryLockPassword(passwordChars: CharArray) = withContext(Dispatchers.Default) {
         val rawRecord = AppLockVerifier.createVerifierRecord(passwordChars, pbkdf2Iterations)
         try {
-            mutex.withLock {
+            primaryIo {
                 val db = helper.writableDatabase
                 val existingDuress = readEncryptedBlobSettingLocked(db, KEY_LOCK_DURESS)
                 try {
@@ -713,7 +742,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun clearAllLockPasswords() = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_LOCK_PRIMARY, KEY_LOCK_DURESS))
             putTextSetting(db, KEY_BIOMETRIC, "0")
@@ -723,7 +752,7 @@ class SqliteVaultStorage(
     override suspend fun setDuressPassword(duressChars: CharArray) = withContext(Dispatchers.Default) {
         val rawRecord = AppLockVerifier.createVerifierRecord(duressChars, pbkdf2Iterations)
         try {
-            mutex.withLock {
+            primaryIo {
                 val db = helper.writableDatabase
                 val primary = readEncryptedBlobSettingLocked(db, KEY_LOCK_PRIMARY)
                     ?: throw IllegalStateException("Configure a primary lock password before setting a duress password")
@@ -743,7 +772,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun clearDuressPassword() = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.delete("kv_settings", "k = ?", arrayOf(KEY_LOCK_DURESS))
             Unit
         }
@@ -763,7 +792,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun getOrCreateDeviceId(): String = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             ensureDeviceIdLocked(helper.writableDatabase)
         }
     }
@@ -773,7 +802,7 @@ class SqliteVaultStorage(
         bearerTokenUtf8: ByteArray,
     ) = withContext(Dispatchers.IO) {
         val encToken = cipher.encrypt(bearerTokenUtf8, KEY_CLOUD_TOKEN.toByteArray(StandardCharsets.UTF_8))
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.beginTransaction()
             try {
@@ -787,7 +816,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun updateCloudAccountMetadata(account: OrbitCloudAccountState) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.beginTransaction()
             try {
@@ -800,33 +829,33 @@ class SqliteVaultStorage(
     }
 
     override suspend fun readCloudBearerTokenUtf8(): ByteArray? = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             readEncryptedBlobSettingLocked(helper.readableDatabase, KEY_CLOUD_TOKEN)
         }
     }
 
     override suspend fun saveCloudMasterPassword(masterPasswordUtf8: ByteArray) = withContext(Dispatchers.IO) {
         val enc = cipher.encrypt(masterPasswordUtf8, KEY_CLOUD_MASTER_PWD.toByteArray(StandardCharsets.UTF_8))
-        mutex.withLock {
+        primaryIo {
             putBlobSetting(helper.writableDatabase, KEY_CLOUD_MASTER_PWD, enc)
         }
     }
 
     override suspend fun readCloudMasterPasswordUtf8(): ByteArray? = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             readEncryptedBlobSettingLocked(helper.readableDatabase, KEY_CLOUD_MASTER_PWD)
         }
     }
 
     override suspend fun saveCloudBaselineJson(baselineJsonUtf8: ByteArray) = withContext(Dispatchers.IO) {
         val enc = cipher.encrypt(baselineJsonUtf8, KEY_CLOUD_BASELINE.toByteArray(StandardCharsets.UTF_8))
-        mutex.withLock {
+        primaryIo {
             putBlobSetting(helper.writableDatabase, KEY_CLOUD_BASELINE, enc)
         }
     }
 
     override suspend fun readCloudBaselineJsonUtf8(): ByteArray? = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             readEncryptedBlobSettingLocked(helper.readableDatabase, KEY_CLOUD_BASELINE)
         }
     }
@@ -840,7 +869,7 @@ class SqliteVaultStorage(
         } else {
             null
         }
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.beginTransaction()
             try {
@@ -858,21 +887,23 @@ class SqliteVaultStorage(
     }
 
     override suspend fun readDuressCloudTicketUtf8(): ByteArray? = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        val ctx = kotlin.coroutines.coroutineContext
+        mutex.withLock { workspaceAccess.duressTicket(ctx) {
             readEncryptedBlobSettingLocked(helper.readableDatabase, KEY_CLOUD_DURESS_TICKET)
-        }
+        } }
     }
 
     override suspend fun clearDuressCloudTicket() = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        val ctx = kotlin.coroutines.coroutineContext
+        mutex.withLock { workspaceAccess.duressTicket(ctx) {
             val db = helper.writableDatabase
             db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_CLOUD_DURESS_TICKET, KEY_CLOUD_DURESS_ACTION))
             Unit
-        }
+        } }
     }
 
     override suspend fun clearCloudSession() = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        primaryIo {
             helper.writableDatabase.delete(
                 "kv_settings",
                 "k IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -925,7 +956,7 @@ class SqliteVaultStorage(
             KEY_CLOUD_BASELINE.toByteArray(StandardCharsets.UTF_8),
         )
 
-        mutex.withLock {
+        primaryIo {
             val db = helper.writableDatabase
             db.beginTransaction()
             try {
@@ -1158,6 +1189,10 @@ class InMemoryVaultStorage(
     private var encryptedCloudBaseline: ByteArray? = null
     private var duressCloudAction: DuressCloudAction = DuressCloudAction.NONE
     private var encryptedDuressTicket: ByteArray? = null
+
+    override suspend fun loadLockSettings(): LockSettings = mutex.withLock {
+        LockSettings(encryptedPrimaryVerifier != null, prefs.biometricEnabled, prefs.autoLockTimeoutSeconds)
+    }
 
     override suspend fun loadSnapshot(): VaultSnapshot = mutex.withLock {
         VaultSnapshot(
