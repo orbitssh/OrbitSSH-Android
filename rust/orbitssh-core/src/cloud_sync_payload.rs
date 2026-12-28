@@ -23,6 +23,8 @@ pub struct CloudSyncHost {
     pub auth_password_id: Option<String>,
     pub inline_password_utf8: Option<Vec<u8>>,
     pub jump_host_id: Option<String>,
+    pub keepalive_interval_secs: u32,
+    pub totp_uri: Option<String>,
 }
 
 impl fmt::Debug for CloudSyncHost {
@@ -34,6 +36,8 @@ impl fmt::Debug for CloudSyncHost {
             .field("port", &self.port)
             .field("username", &self.username)
             .field("group_raw", &self.group_raw)
+            .field("keepalive_interval_secs", &self.keepalive_interval_secs)
+            .field("totp_uri", &self.totp_uri.as_ref().map(|_| "<redacted>"))
             .field(
                 "inline_password_utf8",
                 &self.inline_password_utf8.as_ref().map(|_| "<redacted>"),
@@ -96,6 +100,7 @@ pub struct CloudSyncSnippet {
 pub struct CloudSyncForward {
     pub id: String,
     pub name: String,
+    pub forward_type: String,
     pub host_id: String,
     pub bind_host: String,
     pub local_port: u16,
@@ -441,6 +446,20 @@ fn parse_cloud_vault_map(root: &Map<String, Value>) -> ParsedCloudVault {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
+            let keepalive_interval_secs = obj
+                .get("keepaliveInterval")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(300) as u32)
+                .unwrap_or(15);
+
+            let totp_uri = obj
+                .get("totp")
+                .and_then(Value::as_object)
+                .and_then(|t| t.get("uri"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+
             hosts.push(CloudSyncHost {
                 id: id.to_string(),
                 name,
@@ -455,6 +474,8 @@ fn parse_cloud_vault_map(root: &Map<String, Value>) -> ParsedCloudVault {
                 auth_password_id,
                 inline_password_utf8: inline_pwd,
                 jump_host_id,
+                keepalive_interval_secs,
+                totp_uri,
             });
         }
     }
@@ -500,14 +521,18 @@ fn parse_cloud_vault_map(root: &Map<String, Value>) -> ParsedCloudVault {
         }
     }
 
-    // 5. Port Forwarding Rules (`local`)
+    // 5. Port Forwarding Rules (`local`, `remote`, `dynamic`)
     let mut forwards = Vec::new();
     if let Some(arr) = root.get("portForwardingRules").and_then(Value::as_array) {
         for item in arr {
             let Some(obj) = item.as_object() else {
                 continue;
             };
-            if obj.get("type").and_then(Value::as_str).unwrap_or("local") != "local" {
+            let forward_type = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("local");
+            if !["local", "remote", "dynamic"].contains(&forward_type) {
                 continue;
             }
             let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -527,19 +552,33 @@ fn parse_cloud_vault_map(root: &Map<String, Value>) -> ParsedCloudVault {
             else {
                 continue;
             };
-            let Some(remote_host) = obj
-                .get("remoteHost")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some(remote_port) = obj
-                .get("remotePort")
-                .and_then(Value::as_u64)
-                .filter(|p| (1..=65535).contains(p))
-            else {
-                continue;
+            let (remote_host, remote_port) = if forward_type == "dynamic" {
+                (
+                    obj.get("remoteHost")
+                        .and_then(Value::as_str)
+                        .unwrap_or("127.0.0.1")
+                        .to_string(),
+                    obj.get("remotePort")
+                        .and_then(Value::as_u64)
+                        .filter(|p| (1..=65535).contains(p))
+                        .unwrap_or(1080) as u16,
+                )
+            } else {
+                let Some(rh) = obj
+                    .get("remoteHost")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(rp) = obj
+                    .get("remotePort")
+                    .and_then(Value::as_u64)
+                    .filter(|p| (1..=65535).contains(p))
+                else {
+                    continue;
+                };
+                (rh.to_string(), rp as u16)
             };
             let name = obj
                 .get("label")
@@ -556,11 +595,12 @@ fn parse_cloud_vault_map(root: &Map<String, Value>) -> ParsedCloudVault {
             forwards.push(CloudSyncForward {
                 id: id.to_string(),
                 name,
+                forward_type: forward_type.to_string(),
                 host_id: host_id.to_string(),
                 bind_host,
                 local_port: local_port as u16,
-                remote_host: remote_host.to_string(),
-                remote_port: remote_port as u16,
+                remote_host,
+                remote_port,
             });
         }
     }
@@ -722,6 +762,8 @@ fn hosts_equal(a: &CloudSyncHost, b: &CloudSyncHost) -> bool {
         && a.auth_key_id == b.auth_key_id
         && a.auth_password_id == b.auth_password_id
         && a.jump_host_id == b.jump_host_id
+        && a.keepalive_interval_secs == b.keepalive_interval_secs
+        && a.totp_uri == b.totp_uri
 }
 
 fn keys_equal(a: &CloudSyncKey, b: &CloudSyncKey) -> bool {
@@ -742,6 +784,7 @@ fn snippets_equal(a: &CloudSyncSnippet, b: &CloudSyncSnippet) -> bool {
 fn forwards_equal(a: &CloudSyncForward, b: &CloudSyncForward) -> bool {
     a.id == b.id
         && a.name == b.name
+        && a.forward_type == b.forward_type
         && a.host_id == b.host_id
         && a.bind_host == b.bind_host
         && a.local_port == b.local_port
@@ -1839,6 +1882,29 @@ pub fn merge_and_build_orbit_sync_payload(
             }
         }
 
+        if h.keepalive_interval_secs != 15 || obj.contains_key("keepaliveInterval") {
+            obj.insert(
+                "keepaliveInterval".to_string(),
+                json!(h.keepalive_interval_secs),
+            );
+            obj.insert("keepaliveOverride".to_string(), Value::Bool(true));
+        }
+
+        match &h.totp_uri {
+            Some(uri) if !uri.trim().is_empty() => {
+                let mut totp_obj = obj
+                    .get("totp")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                totp_obj.insert("uri".to_string(), Value::String(uri.clone()));
+                obj.insert("totp".to_string(), Value::Object(totp_obj));
+            }
+            _ => {
+                obj.remove("totp");
+            }
+        }
+
         hosts_json_vec.push(obj);
     }
 
@@ -1938,7 +2004,7 @@ pub fn merge_and_build_orbit_sync_payload(
         snippets_json_vec.push(obj);
     }
 
-    // Build `portForwardingRules` JSON (preserving `remote` & `dynamic` Desktop rules!)
+    // Build `portForwardingRules` JSON (preserving any rule lacking `hostId` on Desktop)
     let mut forwards_json_vec: Vec<Map<String, Value>> = Vec::new();
     if let Some(arr) = template_root
         .get("portForwardingRules")
@@ -1946,7 +2012,12 @@ pub fn merge_and_build_orbit_sync_payload(
     {
         for item in arr {
             if let Some(obj) = item.as_object() {
-                if obj.get("type").and_then(Value::as_str).unwrap_or("local") != "local" {
+                let ftype = obj.get("type").and_then(Value::as_str).unwrap_or("local");
+                let has_host = obj
+                    .get("hostId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !["local", "remote", "dynamic"].contains(&ftype) || !has_host {
                     forwards_json_vec.push(obj.clone());
                 }
             }
@@ -1956,18 +2027,20 @@ pub fn merge_and_build_orbit_sync_payload(
         let mut obj = prev_forwards_json.get(&f.id).cloned().unwrap_or_default();
         obj.insert("id".to_string(), Value::String(f.id.clone()));
         obj.insert("label".to_string(), Value::String(f.name.clone()));
-        obj.insert("type".to_string(), Value::String("local".to_string()));
+        obj.insert("type".to_string(), Value::String(f.forward_type.clone()));
         obj.insert("hostId".to_string(), Value::String(f.host_id.clone()));
         obj.insert(
             "bindAddress".to_string(),
             Value::String(f.bind_host.clone()),
         );
         obj.insert("localPort".to_string(), json!(f.local_port));
-        obj.insert(
-            "remoteHost".to_string(),
-            Value::String(f.remote_host.clone()),
-        );
-        obj.insert("remotePort".to_string(), json!(f.remote_port));
+        if f.forward_type != "dynamic" {
+            obj.insert(
+                "remoteHost".to_string(),
+                Value::String(f.remote_host.clone()),
+            );
+            obj.insert("remotePort".to_string(), json!(f.remote_port));
+        }
         obj.insert("status".to_string(), Value::String("inactive".to_string()));
         if !obj.contains_key("createdAt") {
             obj.insert("createdAt".to_string(), json!(now_epoch_ms));
@@ -2164,6 +2237,8 @@ mod tests {
                 auth_password_id: None,
                 inline_password_utf8: None,
                 jump_host_id: None,
+                keepalive_interval_secs: 15,
+                totp_uri: None,
             }],
             keys: Vec::new(),
             passwords: Vec::new(),
@@ -2287,6 +2362,8 @@ mod tests {
                 auth_password_id: None,
                 inline_password_utf8: None,
                 jump_host_id: None,
+                keepalive_interval_secs: 15,
+                totp_uri: None,
             }],
             keys: Vec::new(),
             passwords: Vec::new(),

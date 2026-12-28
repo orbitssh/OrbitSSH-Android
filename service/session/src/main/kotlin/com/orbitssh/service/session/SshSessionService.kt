@@ -14,11 +14,13 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.orbitssh.core.bridge.HostKeyApproval
+import com.orbitssh.core.bridge.KeyboardInteractiveApproval
 import com.orbitssh.core.bridge.OrbitCoreBridge
 import com.orbitssh.core.bridge.SshCredential
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.PortForwardRule
 import com.orbitssh.core.model.RemoteFileEntry
+import com.orbitssh.core.model.ServerStatsSnapshot
 import com.orbitssh.core.model.SftpTransferDirection
 import com.orbitssh.core.model.SftpTransferProgress
 import com.orbitssh.core.model.TerminalThemeId
@@ -137,6 +139,9 @@ class SshSessionService : Service() {
         theme: TerminalThemeId,
         jumpHost: HostProfile? = null,
         jumpCredential: SshCredential? = null,
+        hostTotpUri: String? = null,
+        jumpTotpUri: String? = null,
+        interactiveApproval: KeyboardInteractiveApproval? = null,
         cols: Int = 80,
         rows: Int = 24,
     ): LiveSshSession {
@@ -150,6 +155,9 @@ class SshSessionService : Service() {
                         username = jumpHost.username,
                         credential = jc,
                         approval = approval,
+                        keepaliveIntervalSecs = jumpHost.keepaliveIntervalSecs,
+                        totpUri = jumpTotpUri,
+                        interactiveApproval = interactiveApproval,
                     )
                 }
             }
@@ -162,6 +170,9 @@ class SshSessionService : Service() {
                     credential = cred,
                     approval = approval,
                     jumpSession = jumpSession,
+                    keepaliveIntervalSecs = host.keepaliveIntervalSecs,
+                    totpUri = hostTotpUri,
+                    interactiveApproval = interactiveApproval,
                 )
             }
 
@@ -194,13 +205,152 @@ class SshSessionService : Service() {
             _sessions.update { it + live }
             startSelfAndEnterForeground(_sessions.value.size)
 
-            runCatching {
-                coreBridge.openShell(
-                    session = sshSession,
-                    cols = cols,
-                    rows = rows,
-                    onOutput = { data -> controller.appendOutput(data) },
-                    onClosed = { reason ->
+            attachShellToSession(sessionId, sshSession, controller, writer, cols, rows)
+            return live
+        } catch (t: Throwable) {
+            if (jumpSession != null) {
+                runCatching { jumpSession.disconnect() }
+                runCatching { jumpSession.close() }
+            }
+            throw t
+        }
+    }
+
+    suspend fun reconnectSession(
+        sessionId: String,
+        host: HostProfile,
+        credential: SshCredential,
+        approval: HostKeyApproval,
+        jumpHost: HostProfile? = null,
+        jumpCredential: SshCredential? = null,
+        hostTotpUri: String? = null,
+        jumpTotpUri: String? = null,
+        interactiveApproval: KeyboardInteractiveApproval? = null,
+    ): LiveSshSession {
+        val existing = _sessions.value.firstOrNull { it.id == sessionId }
+            ?: run {
+                credential.close()
+                jumpCredential?.close()
+                throw IllegalStateException("Session no longer exists")
+            }
+
+        var jumpSession: OrbitSshSession? = null
+        try {
+            if (jumpHost != null && jumpCredential != null) {
+                jumpSession = jumpCredential.use { jc ->
+                    coreBridge.connect(
+                        host = jumpHost.hostname,
+                        port = jumpHost.port,
+                        username = jumpHost.username,
+                        credential = jc,
+                        approval = approval,
+                        keepaliveIntervalSecs = jumpHost.keepaliveIntervalSecs,
+                        totpUri = jumpTotpUri,
+                        interactiveApproval = interactiveApproval,
+                    )
+                }
+            }
+
+            val sshSession = credential.use { cred ->
+                coreBridge.connect(
+                    host = host.hostname,
+                    port = host.port,
+                    username = host.username,
+                    credential = cred,
+                    approval = approval,
+                    jumpSession = jumpSession,
+                    keepaliveIntervalSecs = host.keepaliveIntervalSecs,
+                    totpUri = hostTotpUri,
+                    interactiveApproval = interactiveApproval,
+                )
+            }
+
+            cancelSftpTransfer(sessionId)
+            stopForwardsForSession(sessionId)
+            existing.writer.close()
+            serviceScope.launch {
+                closeNativeHandles(existing)
+            }
+
+            val newWriter = SequentialSessionWriter(
+                scope = serviceScope,
+                onWriteBytes = { bytes -> sshSession.writeInput(bytes) },
+                onResizePty = { newCols, newRows ->
+                    sshSession.resizePty(
+                        cols = newCols.coerceAtLeast(1).toUInt(),
+                        rows = newRows.coerceAtLeast(1).toUInt(),
+                    )
+                },
+            )
+            val controller = existing.terminal
+            controller.rebindTransport(
+                newOnSendBytes = newWriter::enqueueBytes,
+                newOnResizePty = newWriter::enqueueResize,
+            )
+            val banner = "\r\n\u001B[92m[Reconnected to ${host.username}@${host.hostname}:${host.port}]\u001B[0m\r\n"
+            controller.appendOutput(banner.toByteArray(StandardCharsets.UTF_8))
+
+            val hadSftpLoaded = existing.sftpEntries.isNotEmpty() || existing.currentSftpPath != "/"
+            val prevSftpPath = existing.currentSftpPath.ifBlank { "/" }
+            val updated = existing.copy(
+                host = host,
+                sshSession = sshSession,
+                jumpSshSession = jumpSession,
+                writer = newWriter,
+                status = SessionStatus.CONNECTED,
+                closedReason = null,
+                sftpSession = null,
+                sftpError = null,
+                sftpTransfer = null,
+            )
+            _sessions.update { list -> list.map { if (it.id == sessionId) updated else it } }
+            startSelfAndEnterForeground(_sessions.value.size)
+
+            attachShellToSession(
+                sessionId = sessionId,
+                sshSession = sshSession,
+                controller = controller,
+                writer = newWriter,
+                cols = controller.cols,
+                rows = controller.rows,
+            )
+            if (hadSftpLoaded) {
+                serviceScope.launch {
+                    openOrRefreshSftp(sessionId, prevSftpPath)
+                }
+            }
+            return updated
+        } catch (t: Throwable) {
+            if (jumpSession != null) {
+                runCatching { jumpSession.disconnect() }
+                runCatching { jumpSession.close() }
+            }
+            throw t
+        }
+    }
+
+    private suspend fun attachShellToSession(
+        sessionId: String,
+        sshSession: OrbitSshSession,
+        controller: OrbitTerminalController,
+        writer: SequentialSessionWriter,
+        cols: Int,
+        rows: Int,
+    ) {
+        runCatching {
+            coreBridge.openShell(
+                session = sshSession,
+                cols = cols,
+                rows = rows,
+                onOutput = { data ->
+                    val current = _sessions.value.firstOrNull { it.id == sessionId }
+                    if (current != null && current.sshSession === sshSession) {
+                        controller.appendOutput(data)
+                    }
+                },
+                onClosed = { reason ->
+                    val current = _sessions.value.firstOrNull { it.id == sessionId }
+                    if (current != null && current.sshSession === sshSession) {
                         controller.markClosed()
                         writer.close()
                         cancelSftpTransfer(sessionId)
@@ -209,35 +359,28 @@ class SshSessionService : Service() {
                         controller.appendOutput(msg.toByteArray(StandardCharsets.UTF_8))
                         _sessions.update { list ->
                             list.map {
-                                if (it.id == sessionId) {
+                                if (it.id == sessionId && it.sshSession === sshSession) {
                                     it.copy(status = SessionStatus.CLOSED, closedReason = reason, sftpTransfer = null)
                                 } else {
                                     it
                                 }
                             }
                         }
-                    },
-                )
-            }.onFailure { err ->
-                controller.markClosed()
-                writer.close()
-                _sessions.update { list ->
-                    list.map {
-                        if (it.id == sessionId) {
-                            it.copy(status = SessionStatus.ERROR, closedReason = err.message)
-                        } else {
-                            it
-                        }
+                    }
+                },
+            )
+        }.onFailure { err ->
+            controller.markClosed()
+            writer.close()
+            _sessions.update { list ->
+                list.map {
+                    if (it.id == sessionId && it.sshSession === sshSession) {
+                        it.copy(status = SessionStatus.ERROR, closedReason = err.message)
+                    } else {
+                        it
                     }
                 }
             }
-            return live
-        } catch (t: Throwable) {
-            if (jumpSession != null) {
-                runCatching { jumpSession.disconnect() }
-                runCatching { jumpSession.close() }
-            }
-            throw t
         }
     }
 
@@ -287,12 +430,9 @@ class SshSessionService : Service() {
         } ?: return Result.failure(IllegalStateException("NO_ACTIVE_SESSION_FOR_HOST"))
 
         return runCatching {
-            val handle = coreBridge.startLocalForward(
+            val handle = coreBridge.startForward(
                 session = live.sshSession,
-                bindHost = rule.bindHost,
-                localPort = rule.localPort,
-                remoteHost = rule.remoteHost,
-                remotePort = rule.remotePort,
+                rule = rule,
             )
             val boundPort = handle.boundPort().toInt()
             runningForwards[rule.id] = RunningForward(
@@ -304,6 +444,15 @@ class SshSessionService : Service() {
             )
             syncActiveForwardState()
             boundPort
+        }
+    }
+
+    suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> {
+        val live = _sessions.value.firstOrNull {
+            it.id == sessionId && it.status == SessionStatus.CONNECTED
+        } ?: return Result.failure(IllegalStateException("Session is not connected"))
+        return runCatching {
+            coreBridge.probeServerStats(live.sshSession)
         }
     }
 

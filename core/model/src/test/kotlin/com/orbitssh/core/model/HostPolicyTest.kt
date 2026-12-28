@@ -20,6 +20,16 @@ class HostPolicyTest {
         assertTrue(HostPolicy.isValidLocalForward("127.0.0.1", 5432, "db.internal", 5432))
         assertFalse(HostPolicy.isValidLocalForward("127.0.0.1", 80, "db.internal", 5432))
         assertFalse(HostPolicy.isValidLocalForward("", 5432, "db.internal", 5432))
+
+        // Dynamic SOCKS5 (-D) requires unprivileged local bind port >= 1024 and ignores remote host/port
+        assertTrue(HostPolicy.isValidForward(PortForwardType.DYNAMIC, "127.0.0.1", 1080, "", 0))
+        assertFalse(HostPolicy.isValidForward(PortForwardType.DYNAMIC, "127.0.0.1", 80, "", 0))
+
+        // Remote port forward (-R) listens on the remote SSH server (ports 1..65535 valid)
+        assertTrue(HostPolicy.isValidForward(PortForwardType.REMOTE, "0.0.0.0", 80, "127.0.0.1", 8080))
+
+        val socksRule = PortForwardRule("f1", "socks", "h1", "127.0.0.1", 1080, type = PortForwardType.DYNAMIC)
+        assertEquals("-D 127.0.0.1:1080 (SOCKS5)", socksRule.summary)
     }
 
     @Test

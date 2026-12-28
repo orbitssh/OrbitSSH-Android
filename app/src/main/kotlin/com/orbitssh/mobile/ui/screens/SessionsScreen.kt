@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orbitssh.core.model.RemoteFileEntry
+import com.orbitssh.core.model.ServerStatsSnapshot
 import com.orbitssh.core.model.SftpTransferDirection
 import com.orbitssh.core.terminal.OrbitTerminalSurface
 import com.orbitssh.core.terminal.TerminalBarLabels
@@ -72,6 +73,8 @@ fun SessionsScreen(
     sessions: List<LiveSshSession>,
     onSelectSession: (String) -> Unit,
     onCloseSession: (String) -> Unit,
+    onReconnectSession: (String) -> Unit,
+    onProbeServerStats: suspend (String) -> Result<ServerStatsSnapshot>,
     onToggleSftpMode: () -> Unit,
     onToggleSftpHiddenFiles: () -> Unit,
     onFontSizeDelta: (Int) -> Unit,
@@ -103,6 +106,10 @@ fun SessionsScreen(
 ) {
     val active = sessions.firstOrNull { it.id == state.activeSessionId } ?: sessions.firstOrNull()
     val scope = rememberCoroutineScope()
+    var showStatsDialog by remember { mutableStateOf(false) }
+    var statsLoading by remember { mutableStateOf(false) }
+    var statsSnapshot by remember { mutableStateOf<ServerStatsSnapshot?>(null) }
+    var statsError by remember { mutableStateOf<String?>(null) }
 
     if (active == null) {
         Column(
@@ -225,6 +232,32 @@ fun SessionsScreen(
                 }
             }
 
+            if (active.status == SessionStatus.CONNECTED) {
+                Surface(
+                    onClick = {
+                        showStatsDialog = true
+                        statsLoading = true
+                        statsError = null
+                        scope.launch {
+                            onProbeServerStats(active.id)
+                                .onSuccess { statsSnapshot = it }
+                                .onFailure { statsError = it.message }
+                            statsLoading = false
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    color = OrbitMidnight.Control,
+                ) {
+                    Text(
+                        text = stringResource(R.string.session_stats_btn),
+                        color = OrbitMidnight.Primary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
             Surface(
                 onClick = onToggleSftpMode,
                 shape = RoundedCornerShape(8.dp),
@@ -241,6 +274,50 @@ fun SessionsScreen(
         }
 
         HorizontalDivider(color = OrbitMidnight.Border)
+
+        if (active.status != SessionStatus.CONNECTED) {
+            val isReconnecting = state.reconnectingSessionId == active.id
+            Surface(
+                color = OrbitMidnight.Warning.copy(alpha = 0.14f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.session_disconnected_fmt,
+                            active.closedReason?.takeIf { it.isNotBlank() } ?: "closed",
+                        ),
+                        color = OrbitMidnight.Warning,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        onClick = { if (!isReconnecting) onReconnectSession(active.id) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = OrbitMidnight.Primary,
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (isReconnecting) R.string.session_reconnecting else R.string.session_reconnect_btn,
+                            ),
+                            color = OrbitMidnight.OnPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = OrbitMidnight.Border)
+        }
 
         if (!state.activeSessionSftpMode) {
             OrbitTerminalSurface(
@@ -290,6 +367,105 @@ fun SessionsScreen(
                 modifier = Modifier.weight(1f),
             )
         }
+    }
+
+    if (showStatsDialog) {
+        AlertDialog(
+            onDismissRequest = { showStatsDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Text(
+                    stringResource(R.string.stats_dialog_title, active.host.name),
+                    color = OrbitMidnight.Foreground,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (statsLoading) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = OrbitMidnight.Primary, modifier = Modifier.size(26.dp))
+                        }
+                    } else if (!statsError.isNullOrBlank()) {
+                        Text(statsError.orEmpty(), color = OrbitMidnight.Danger, fontSize = 12.sp)
+                    } else {
+                        val snap = statsSnapshot
+                        if (snap != null) {
+                            StatsKvRow(stringResource(R.string.stats_kernel_label), snap.kernel)
+                            StatsKvRow(stringResource(R.string.stats_uptime_label), snap.uptimeSummary)
+                            StatsKvRow(stringResource(R.string.stats_load_label), snap.loadAvg)
+                            HorizontalDivider(color = OrbitMidnight.Border)
+                            if (snap.memTotalMb > 0L) {
+                                Text(
+                                    stringResource(R.string.stats_memory_fmt, snap.memUsedMb, snap.memTotalMb),
+                                    color = OrbitMidnight.Foreground,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                LinearProgressIndicator(
+                                    progress = { snap.memFraction },
+                                    color = OrbitMidnight.Primary,
+                                    trackColor = OrbitMidnight.Control,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (snap.diskTotalGb > 0.0) {
+                                Text(
+                                    stringResource(R.string.stats_disk_fmt, snap.diskUsedGb, snap.diskTotalGb),
+                                    color = OrbitMidnight.Foreground,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                LinearProgressIndicator(
+                                    progress = { snap.diskFraction },
+                                    color = OrbitMidnight.Success,
+                                    trackColor = OrbitMidnight.Control,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !statsLoading && active.status == SessionStatus.CONNECTED,
+                    onClick = {
+                        statsLoading = true
+                        statsError = null
+                        scope.launch {
+                            onProbeServerStats(active.id)
+                                .onSuccess { statsSnapshot = it }
+                                .onFailure { statsError = it.message }
+                            statsLoading = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Primary,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.sftp_refresh))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStatsDialog = false }) {
+                    Text(stringResource(R.string.close), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun StatsKvRow(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = OrbitMidnight.Muted, fontSize = 11.sp)
+        Text(value, color = OrbitMidnight.Foreground, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
     }
 }
 

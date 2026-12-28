@@ -1,5 +1,7 @@
 package com.orbitssh.mobile.cloud
 
+import com.orbitssh.core.model.CloudBackupVersionItem
+import com.orbitssh.core.model.DuressCloudAction
 import com.orbitssh.core.model.OrbitTeamSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -170,6 +172,15 @@ interface OrbitCloudTransport {
     suspend fun putIdentity(token: String, publicKeyB64: String, encPrivateKeyB64: String)
     suspend fun fetchTeamKeys(token: String, teamId: String): OrbitTeamKeysEnvelope
     suspend fun fetchTeamVault(token: String, teamId: String): OrbitTeamVaultSnapshot
+
+    suspend fun listBackupVersions(token: String): List<CloudBackupVersionItem>
+    suspend fun downloadBackupVersion(token: String, revision: String): OrbitSyncedFile
+    suspend fun prepareDuressProtection(
+        token: String,
+        protectionDeviceId48Hex: String,
+        action: DuressCloudAction,
+    ): String?
+    suspend fun activateDuressProtection(ticket: String): Boolean
 }
 
 /**
@@ -429,6 +440,100 @@ class HttpsOrbitCloudTransport(
         )
     }
 
+    override suspend fun listBackupVersions(token: String): List<CloudBackupVersionItem> {
+        val resp = executeJsonRequest(
+            path = "/api/sync/versions",
+            method = "GET",
+            token = token,
+            jsonBody = null,
+        )
+        val arr = MiniJson.parseArray(resp.bodyText)
+        if (arr.size > 11) {
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid backup version list")
+        }
+        return arr.map { raw ->
+            @Suppress("UNCHECKED_CAST")
+            val row = raw as? Map<String, Any?>
+                ?: throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid backup version item")
+            val revision = (row["revision"] as? String)?.takeIf { UUID_REGEX.matches(it) }
+                ?: throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid backup revision ID")
+            val version = (row["version"] as? Number)?.toInt()
+                ?: throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid backup version number")
+            val size = (row["size"] as? Number)?.toLong() ?: 0L
+            val current = row["current"] == true
+            val updatedBy = (row["updatedBy"] as? String)?.takeIf { it.isNotBlank() }
+            val updatedAt = (row["updatedAt"] as? Number)?.toLong()
+            CloudBackupVersionItem(
+                revision = revision,
+                version = version,
+                sizeBytes = size,
+                current = current,
+                updatedBy = updatedBy,
+                updatedAtEpochMs = updatedAt,
+            )
+        }
+    }
+
+    override suspend fun downloadBackupVersion(token: String, revision: String): OrbitSyncedFile {
+        if (!UUID_REGEX.matches(revision)) {
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid backup revision ID")
+        }
+        val resp = executeJsonRequest(
+            path = "/api/sync/versions/$revision",
+            method = "GET",
+            token = token,
+            jsonBody = null,
+        )
+        return OrbitSyncedFile.fromJsonString(resp.bodyText)
+    }
+
+    override suspend fun prepareDuressProtection(
+        token: String,
+        protectionDeviceId48Hex: String,
+        action: DuressCloudAction,
+    ): String? {
+        if (!PROTECTION_DEVICE_ID_REGEX.matches(protectionDeviceId48Hex)) {
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid protection device identifier")
+        }
+        val body = MiniJson.stringify(
+            linkedMapOf(
+                "deviceId" to protectionDeviceId48Hex,
+                "action" to action.wireMode,
+                "hideHours" to action.hideHours,
+            ),
+        )
+        val resp = executeJsonRequest(
+            path = "/api/sync/desktop/v2/protection",
+            method = "POST",
+            token = token,
+            jsonBody = body,
+        )
+        val map = MiniJson.parseObject(resp.bodyText)
+        val ticket = map["ticket"] as? String
+            ?: throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Missing protection ticket response")
+        if (action == DuressCloudAction.NONE) {
+            if (ticket.isNotEmpty()) {
+                throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Unexpected non-empty clear ticket")
+            }
+            return null
+        }
+        if (!PROTECTION_TICKET_REGEX.matches(ticket)) {
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Invalid protection ticket format")
+        }
+        return ticket
+    }
+
+    override suspend fun activateDuressProtection(ticket: String): Boolean {
+        if (!PROTECTION_TICKET_REGEX.matches(ticket)) return false
+        val resp = executeRawRequest(
+            path = "/api/sync/desktop/v1/protection/activate",
+            method = "POST",
+            headers = mapOf("Authorization" to "Bearer $ticket"),
+            bodyBytes = null,
+        )
+        return resp.status == 204
+    }
+
     private fun parseAuthenticated(map: Map<String, Any?>): OrbitLoginOutcome.Authenticated {
         val token = (map["token"] as? String)?.takeIf { it.isNotBlank() }
             ?: throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Missing session token")
@@ -605,6 +710,8 @@ class HttpsOrbitCloudTransport(
         private val STRONG_ETAG_REGEX = Regex("^\"[\\da-fA-F]{8}-[\\da-fA-F]{4}-[\\da-fA-F]{4}-[\\da-fA-F]{4}-[\\da-fA-F]{12}\"$")
         private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
         private val TEAM_ID_REGEX = Regex("^t-[0-9a-f]{32}$")
+        private val PROTECTION_DEVICE_ID_REGEX = Regex("^[a-f0-9]{48}$")
+        private val PROTECTION_TICKET_REGEX = Regex("^[A-Za-z0-9_-]{43}$")
         private val VALID_ROLES = setOf("owner", "admin", "member", "viewer")
     }
 }

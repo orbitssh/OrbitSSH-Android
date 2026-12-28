@@ -112,26 +112,34 @@
 
     <string name="vault_keychain">钥匙串</string>
     <string name="vault_snippets">命令片段</string>
-    <string name="vault_forwarding">本地转发</string>
-    <string name="generate_ed25519">生成 Ed25519 密钥</string>
+    <string name="vault_forwarding">端口转发</string>
+    <string name="generate_ed25519">生成 SSH 密钥</string>
+    <string name="generate_key_title">生成 SSH 密钥对</string>
+    <string name="label_key_algorithm">密钥算法</string>
     <string name="import_key">导入私钥</string>
     <string name="import_key_pem">OpenSSH 私钥 PEM 内容</string>
     <string name="add_password">保存密码</string>
     <string name="add_snippet">新增片段</string>
     <string name="label_command">Shell 命令</string>
     <string name="label_category">分类</string>
-    <string name="add_forward">新增本地转发 (-L)</string>
+    <string name="add_forward">新增端口转发 (-L / -D / -R)</string>
+    <string name="forward_type_local">本地转发 (-L)</string>
+    <string name="forward_type_dynamic">动态 SOCKS5 (-D)</string>
+    <string name="forward_type_remote">远程转发 (-R)</string>
     <string name="label_bind_host">本地监听 IP</string>
-    <string name="label_local_port">本地端口（≥1024）</string>
+    <string name="label_local_port">本地监听端口</string>
+    <string name="label_remote_bind_host">远端监听 IP</string>
+    <string name="label_remote_listen_port">远端监听端口</string>
     <string name="label_remote_host">目标主机地址</string>
     <string name="label_remote_port">目标端口</string>
     <string name="label_via_host">经由 SSH 主机隧道</string>
     <string name="forward_need_host">请先添加至少一台 SSH 主机，再创建端口转发规则。</string>
-    <string name="forward_need_session">请先连接主机 %1$s，再启动该本地端口转发。</string>
-    <string name="forward_started">本地转发已监听 127.0.0.1:%1$d</string>
+    <string name="forward_need_session">请先连接主机 %1$s，再启动该端口转发规则。</string>
+    <string name="forward_started">隧道已在端口 %1$d 启动</string>
     <string name="copy_pubkey">复制公钥</string>
     <string name="pubkey_copied">公钥已复制到剪贴板</string>
     <string name="key_generated">已通过 Rust 内核生成并加密保存新密钥</string>
+    <string name="key_generated_alg_fmt">已生成并加密保存 %1$s 密钥</string>
     <string name="key_imported">私钥已导入并加密保存</string>
     <string name="password_saved">密码已加密保存</string>
     <string name="run">运行</string>
@@ -219,4 +227,51 @@
     <string name="lock_error">密码不正确，请重试。</string>
 
     <string name="brand_desc">OrbitSSH 徽标</string>
+
+    <string name="import_ssh_config_btn">导入配置</string>
+    <string name="import_ssh_config_title">导入 OpenSSH 配置</string>
+    <string name="import_ssh_config_desc">选择本地 ~/.ssh/config 文件，或在下方粘贴 OpenSSH Host / ProxyJump 配置内容。</string>
+    <string name="import_ssh_config_pick_file">选择配置文件</string>
+    <string name="import_ssh_config_hint">Host bastion\n  HostName 203.0.113.10\n  User ops</string>
+    <string name="import_ssh_config_submit">导入主机</string>
+    <string name="import_ssh_config_done_fmt">已从 SSH 配置导入 %1$d 台主机</string>
+    <string name="import_ssh_config_empty">未在配置中解析到具体的主机条目</string>
+
+    <string name="label_keepalive_secs">心跳保活秒数（0=关闭）</string>
+    <string name="label_host_totp">TOTP 密钥或 otpauth:// 链接（可选）</string>
+    <string name="host_totp_configured">TOTP 密钥已加密保存在 Android Keystore</string>
+    <string name="host_totp_clear">清除 TOTP</string>
+    <string name="host_totp_invalid">TOTP Base32 密钥或 otpauth://totp 链接格式无效</string>
+    <string name="host_totp_copy_btn">动态码</string>
+    <string name="host_totp_copied_fmt">已复制动态码 %1$s（剩余 %2$d 秒）</string>
+    <string name="auth_interactive_mfa_mode">交互式认证 / PAM 动态口令（无预填密码）</string>
+    <string name="ki_dialog_default_title">SSH 交互式验证</string>
+    <string name="ki_submit_btn">提交验证</string>
+
+    <string name="session_disconnected_fmt">连接已断开（%1$s）</string>
+    <string name="session_reconnect_btn">一键重连</string>
+    <string name="session_reconnecting">正在重连…</string>
+    <string name="session_reconnected_toast">会话已原地恢复重连</string>
+    <string name="session_stats_btn">监控</string>
+    <string name="stats_dialog_title">服务器实时状态 · %1$s</string>
+    <string name="stats_kernel_label">系统内核</string>
+    <string name="stats_uptime_label">运行时长</string>
+    <string name="stats_load_label">CPU 负载</string>
+    <string name="stats_memory_fmt">内存占用：%1$d / %2$d MB</string>
+    <string name="stats_disk_fmt">根分区磁盘 (/)：%1$.1f / %2$.1f GB</string>
+
+    <string name="cloud_history_btn">历史版本</string>
+    <string name="cloud_history_title">云端加密快照历史</string>
+    <string name="cloud_history_empty">云端暂无历史版本记录。</string>
+    <string name="cloud_history_item_fmt">v%1$d · %2$s</string>
+    <string name="cloud_history_current_badge">当前</string>
+    <string name="cloud_history_restore_btn">恢复此版</string>
+    <string name="cloud_history_restored_fmt">已恢复历史云端快照（新版本 v%1$d）</string>
+
+    <string name="duress_cloud_title">胁迫云端保护策略</string>
+    <string name="duress_cloud_none">仅本地隔离</string>
+    <string name="duress_cloud_hide72h">隐藏云端 72 小时</string>
+    <string name="duress_cloud_purge">销毁云端备份</string>
+    <string name="duress_cloud_desc">预先签发硬件加密保护凭据；输入胁迫密码时无需登录令牌即可自动触发云端保护。</string>
+    <string name="duress_cloud_saved">胁迫云端保护策略已更新</string>
 </resources>

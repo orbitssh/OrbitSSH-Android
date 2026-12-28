@@ -1,6 +1,8 @@
 package com.orbitssh.mobile
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -61,6 +63,8 @@ import com.orbitssh.mobile.ui.screens.ConnectAuthDialog
 import com.orbitssh.mobile.ui.screens.HostFormDialog
 import com.orbitssh.mobile.ui.screens.HostKeyChangedDialog
 import com.orbitssh.mobile.ui.screens.HostsScreen
+import com.orbitssh.mobile.ui.screens.ImportSshConfigDialog
+import com.orbitssh.mobile.ui.screens.KeyboardInteractiveChallengeDialog
 import com.orbitssh.mobile.ui.screens.LockOverlayDialog
 import com.orbitssh.mobile.ui.screens.SessionsScreen
 import com.orbitssh.mobile.ui.screens.SettingsScreen
@@ -124,11 +128,13 @@ private fun OrbitAndroidApp(
 
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
     var showNewHostDialog by remember { mutableStateOf(false) }
+    var showImportSshConfigDialog by remember { mutableStateOf(false) }
     var showSnippetsDialog by remember { mutableStateOf(false) }
     var lockError by remember { mutableStateOf<String?>(null) }
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
 
     val pubkeyCopiedText = stringResource(R.string.pubkey_copied)
-    val keyGeneratedText = stringResource(R.string.key_generated)
+    val keyGeneratedAlgTemplate = stringResource(R.string.key_generated_alg_fmt, "%s")
     val keyImportedText = stringResource(R.string.key_imported)
     val passwordSavedText = stringResource(R.string.password_saved)
     val lockErrorText = stringResource(R.string.lock_error)
@@ -137,12 +143,19 @@ private fun OrbitAndroidApp(
     val lockClearedText = stringResource(R.string.lock_cleared)
     val duressSavedText = stringResource(R.string.duress_saved)
     val duressClearedText = stringResource(R.string.duress_cleared)
+    val duressCloudSavedText = stringResource(R.string.duress_cloud_saved)
     val biometricUnavailableText = stringResource(R.string.biometric_unavailable)
     val biometricTitle = stringResource(R.string.biometric_prompt_title)
     val biometricSub = stringResource(R.string.biometric_prompt_sub)
     val usePasswordLabel = stringResource(R.string.use_password)
     val noSessionsText = stringResource(R.string.no_sessions)
     val connectFailedText = stringResource(R.string.connect_failed)
+    val sessionReconnectedToast = stringResource(R.string.session_reconnected_toast)
+    val hostTotpInvalidText = stringResource(R.string.host_totp_invalid)
+    val hostTotpCopiedTemplate = stringResource(R.string.host_totp_copied_fmt, "%s", 999991)
+    val sshConfigImportedTemplate = stringResource(R.string.import_ssh_config_done_fmt, 999991)
+    val sshConfigEmptyText = stringResource(R.string.import_ssh_config_empty)
+    val cloudHistoryRestoredTemplate = stringResource(R.string.cloud_history_restored_fmt, 999991)
 
     val cloudSignedInToast = stringResource(R.string.cloud_signed_in_toast)
     val cloudSignedOutToast = stringResource(R.string.cloud_signed_out_toast)
@@ -274,6 +287,7 @@ private fun OrbitAndroidApp(
                     state = state,
                     connectedHostIds = connectedHostIds,
                     onAddHost = { showNewHostDialog = true },
+                    onImportSshConfig = { showImportSshConfigDialog = true },
                     onQuickCloudClick = {
                         if (state.cloudAccount != null && state.hasSavedCloudMasterPassword) {
                             viewModel.syncOrbitCloudNow(
@@ -302,6 +316,20 @@ private fun OrbitAndroidApp(
                         ensureNotifPerm()
                         viewModel.beginConnectTeamHost(teamHost, openSftp)
                     },
+                    onCopyHostTotp = { host ->
+                        viewModel.copyHostTotpCode(
+                            hostId = host.id,
+                            onCodeReady = { code, secsLeft ->
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("orbitssh-totp", code))
+                                viewModel.postBanner(
+                                    hostTotpCopiedTemplate
+                                        .replace("%s", code)
+                                        .replace("999991", secsLeft.toString()),
+                                )
+                            },
+                            errorMessage = hostTotpInvalidText,
+                        )
+                    },
                     onEditHost = { host -> editingHost = host },
                 )
 
@@ -310,6 +338,10 @@ private fun OrbitAndroidApp(
                     sessions = sessions,
                     onSelectSession = { id -> viewModel.setActiveSession(id, state.activeSessionSftpMode) },
                     onCloseSession = viewModel::closeSession,
+                    onReconnectSession = { id ->
+                        viewModel.requestReconnectSession(id, sessionReconnectedToast, connectFailedText)
+                    },
+                    onProbeServerStats = viewModel::probeServerStats,
                     onToggleSftpMode = viewModel::toggleSftpMode,
                     onToggleSftpHiddenFiles = viewModel::toggleSftpShowHiddenFiles,
                     onFontSizeDelta = viewModel::adjustFontSize,
@@ -330,12 +362,18 @@ private fun OrbitAndroidApp(
 
                 MainTab.VAULT -> {
                     val forwardNeedSessionFmt = stringResource(R.string.forward_need_session, "%s")
-                    val forwardStartedFmt = stringResource(R.string.forward_started, 0)
+                    val forwardStartedFmt = stringResource(R.string.forward_started, 999991)
                     VaultScreen(
                         state = state,
                         activeForwards = activeForwards,
                         onSelectSection = viewModel::selectVaultSection,
-                        onGenerateKey = { viewModel.generateEd25519Key(keyGeneratedText) },
+                        onGenerateKey = { alg, customName ->
+                            viewModel.generateSshKey(
+                                algorithm = alg,
+                                customName = customName,
+                                successMessage = keyGeneratedAlgTemplate.replace("%s", alg.displayLabel),
+                            )
+                        },
                         onImportKey = { name, pem, passphrase ->
                             viewModel.importPrivateKey(name, pem, passphrase, keyImportedText)
                         },
@@ -350,13 +388,13 @@ private fun OrbitAndroidApp(
                         onRunSnippet = { snippet ->
                             viewModel.sendSnippetToActiveSession(snippet, noSessionsText)
                         },
-                        onAddForward = viewModel::addLocalForwardRule,
+                        onAddForward = viewModel::addForwardRule,
                         onDeleteForward = viewModel::deleteForwardRule,
                         onToggleForward = { rule ->
                             viewModel.toggleForward(
                                 rule = rule,
                                 needSessionMessageFmt = { hostName -> forwardNeedSessionFmt.replace("%s", hostName) },
-                                startedMessageFmt = { port -> forwardStartedFmt.replace("0", port.toString()) },
+                                startedMessageFmt = { port -> forwardStartedFmt.replace("999991", port.toString()) },
                             )
                         },
                         onBannerMessage = viewModel::postBanner,
@@ -397,6 +435,18 @@ private fun OrbitAndroidApp(
                             errors = cloudErrorMessages,
                         )
                     },
+                    onCloudLoadHistory = { viewModel.loadCloudVersionHistory(cloudErrorMessages) },
+                    onCloudRestoreVersion = { revision, masterPwd ->
+                        viewModel.restoreCloudVersion(
+                            revision = revision,
+                            masterPasswordInput = masterPwd,
+                            restoredFmt = { ver -> cloudHistoryRestoredTemplate.replace("999991", ver.toString()) },
+                            errors = cloudErrorMessages,
+                        )
+                    },
+                    onConfigureDuressCloudProtection = { action ->
+                        viewModel.configureDuressCloudProtection(action, duressCloudSavedText, cloudErrorMessages)
+                    },
                     onSetPrimaryLockPassword = { pwd ->
                         viewModel.configurePrimaryLockPassword(pwd, lockMinCharsText, lockSavedText)
                     },
@@ -435,7 +485,7 @@ private fun OrbitAndroidApp(
                 showNewHostDialog = false
                 editingHost = null
             },
-            onSave = { name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId ->
+            onSave = { name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId, keepaliveSecs, totpInput, clearTotp ->
                 val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                 val host = if (existing != null) {
                     val keepCustomGroup = if (group == existing.group) existing.customGroupRaw else null
@@ -450,11 +500,28 @@ private fun OrbitAndroidApp(
                         authKeyId = authKeyId,
                         authPasswordId = authPasswordId,
                         jumpHostId = jumpHostId,
+                        keepaliveIntervalSecs = keepaliveSecs,
                     )
                 } else {
-                    viewModel.createNewHost(name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId)
+                    viewModel.createNewHost(
+                        name = name,
+                        hostname = hostname,
+                        port = port,
+                        username = username,
+                        group = group,
+                        tagsCsv = tagsCsv,
+                        authKeyId = authKeyId,
+                        authPasswordId = authPasswordId,
+                        jumpHostId = jumpHostId,
+                        keepaliveIntervalSecs = keepaliveSecs,
+                    )
                 }
-                viewModel.saveHost(host)
+                viewModel.saveHostWithTotp(
+                    host = host,
+                    rawTotpInput = totpInput,
+                    clearTotp = clearTotp,
+                    invalidTotpMessage = hostTotpInvalidText,
+                )
                 showNewHostDialog = false
                 editingHost = null
             },
@@ -484,9 +551,35 @@ private fun OrbitAndroidApp(
             busy = state.connectBusy,
             error = state.connectError,
             onDismiss = viewModel::dismissConnectDialog,
-            onSubmit = { secret, jumpSecret ->
-                viewModel.submitConnect(secret, jumpSecret, connectFailedText)
+            onSubmit = { secret, jumpSecret, allowEmptyInteractive ->
+                viewModel.submitConnect(secret, jumpSecret, connectFailedText, allowEmptyInteractive)
             },
+        )
+    }
+
+    if (showImportSshConfigDialog) {
+        ImportSshConfigDialog(
+            onDismiss = { showImportSshConfigDialog = false },
+            onImport = { configText ->
+                showImportSshConfigDialog = false
+                viewModel.importOpenSshConfig(
+                    configText = configText,
+                    importedFmt = { count -> sshConfigImportedTemplate.replace("999991", count.toString()) },
+                    emptyMessage = sshConfigEmptyText,
+                )
+            },
+        )
+    }
+
+    val interactivePrompt = state.interactivePrompt
+    if (interactivePrompt != null) {
+        KeyboardInteractiveChallengeDialog(
+            host = interactivePrompt.host,
+            name = interactivePrompt.name,
+            instructions = interactivePrompt.instructions,
+            prompts = interactivePrompt.prompts,
+            onCancel = viewModel::cancelInteractivePrompts,
+            onSubmit = viewModel::submitInteractivePrompts,
         )
     }
 

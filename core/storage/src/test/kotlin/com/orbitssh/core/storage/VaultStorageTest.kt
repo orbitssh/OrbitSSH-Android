@@ -1,5 +1,6 @@
 package com.orbitssh.core.storage
 
+import com.orbitssh.core.model.DuressCloudAction
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.KeychainKey
@@ -76,5 +77,31 @@ class VaultStorageTest {
         assertEquals(UnlockMatch.INVALID, store.verifyUnlockPassword("wrong-pass".toCharArray()))
         assertEquals(UnlockMatch.PRIMARY, store.verifyUnlockPassword("Primary#2026".toCharArray()))
         assertEquals(UnlockMatch.DURESS, store.verifyUnlockPassword("Duress!9999".toCharArray()))
+    }
+
+    @Test
+    fun encryptsPerHostTotpSecretsAndDuressCloudTicketsWithoutLeakingOnHostUpsert() = runTest {
+        val store = InMemoryVaultStorage()
+        val host = HostProfile("h-totp", "bastion", "203.0.113.5", 22, "ops", keepaliveIntervalSecs = 25)
+        store.upsertHost(host)
+        val totpSecret = "otpauth://totp/bastion?secret=JBSWY3DPEHPK3PXP&digits=6&period=30".encodeToByteArray()
+        store.saveHostTotpUri("h-totp", totpSecret)
+
+        // Updating host metadata must preserve encrypted TOTP flag & secret
+        store.upsertHost(host.copy(favorite = true))
+        val snap1 = store.loadSnapshot()
+        assertTrue(snap1.hosts.single().hasTotp)
+        assertEquals(25, snap1.hosts.single().keepaliveIntervalSecs)
+        assertArrayEquals(totpSecret, store.readHostTotpUriUtf8("h-totp"))
+
+        val ticket = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ABCDE".encodeToByteArray()
+        store.saveDuressCloudProtection(DuressCloudAction.PURGE, ticket)
+        val snap2 = store.loadSnapshot()
+        assertEquals(DuressCloudAction.PURGE, snap2.duressCloudAction)
+        assertTrue(snap2.hasDuressCloudTicket)
+        assertArrayEquals(ticket, store.readDuressCloudTicketUtf8())
+
+        store.clearDuressCloudTicket()
+        assertFalse(store.loadSnapshot().hasDuressCloudTicket)
     }
 }

@@ -18,14 +18,16 @@ class OrbitTerminalController(
     initialCols: Int = 80,
     initialRows: Int = 24,
     initialTheme: TerminalThemeId = TerminalThemeId.MIDNIGHT,
-    private val onSendBytes: (ByteArray) -> Unit,
-    private val onResizePty: (cols: Int, rows: Int) -> Unit,
+    onSendBytes: (ByteArray) -> Unit,
+    onResizePty: (cols: Int, rows: Int) -> Unit,
     private val onTitleChangedCallback: (String) -> Unit = {},
     private val onCopyCallback: (String) -> Unit = {},
     private val onPasteRequestedCallback: () -> Unit = {},
 ) {
     private val lock = Any()
     private val closed = AtomicBoolean(false)
+    private val sendBytesRef = AtomicReference(onSendBytes)
+    private val resizePtyRef = AtomicReference(onResizePty)
     private val onInvalidateRef = AtomicReference<(() -> Unit)?>(null)
     private val ctrlArmedRef = AtomicBoolean(false)
     private val altArmedRef = AtomicBoolean(false)
@@ -46,7 +48,7 @@ class OrbitTerminalController(
         override fun write(data: ByteArray, offset: Int, count: Int) {
             if (closed.get() || count <= 0) return
             val slice = data.copyOfRange(offset, offset + count)
-            onSendBytes(slice)
+            sendBytesRef.get().invoke(slice)
         }
 
         override fun titleChanged(oldTitle: String?, newTitle: String?) {
@@ -142,7 +144,7 @@ class OrbitTerminalController(
             emulator.resize(clampedCols, clampedRows, cellWidthPx.coerceAtLeast(1), cellHeightPx.coerceAtLeast(1))
         }
         if (changed && !closed.get()) {
-            onResizePty(clampedCols, clampedRows)
+            resizePtyRef.get().invoke(clampedCols, clampedRows)
         }
         requestInvalidate()
     }
@@ -170,7 +172,7 @@ class OrbitTerminalController(
     fun sendRawText(text: String) {
         if (closed.get() || text.isEmpty()) return
         val bytes = text.toByteArray(StandardCharsets.UTF_8)
-        onSendBytes(bytes)
+        sendBytesRef.get().invoke(bytes)
     }
 
     fun sendModifiedText(text: String) {
@@ -199,6 +201,18 @@ class OrbitTerminalController(
         synchronized(lock) {
             emulator.paste(text)
         }
+    }
+
+    fun rebindTransport(
+        newOnSendBytes: (ByteArray) -> Unit,
+        newOnResizePty: (cols: Int, rows: Int) -> Unit,
+    ) {
+        sendBytesRef.set(newOnSendBytes)
+        resizePtyRef.set(newOnResizePty)
+        ctrlArmedRef.set(false)
+        altArmedRef.set(false)
+        closed.set(false)
+        requestInvalidate()
     }
 
     fun markClosed() {

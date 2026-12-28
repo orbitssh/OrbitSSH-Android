@@ -63,6 +63,8 @@ data class HostProfile(
     val authPasswordId: String? = null,
     val jumpHostId: String? = null,
     val customGroupRaw: String? = null,
+    val keepaliveIntervalSecs: Int = 15,
+    val hasTotp: Boolean = false,
 ) {
     val trustKey: String
         get() = HostPolicy.canonicalTrustKey(hostname, port)
@@ -102,17 +104,41 @@ data class SnippetItem(
     val command: String,
 )
 
+enum class SshKeyAlgorithmOption(val id: String, val displayLabel: String) {
+    ED25519("ed25519", "Ed25519"),
+    ECDSA_P256("ecdsa-p256", "ECDSA P-256"),
+    RSA("rsa", "RSA 3072");
+}
+
+enum class PortForwardType(val wire: String) {
+    LOCAL("local"),
+    REMOTE("remote"),
+    DYNAMIC("dynamic");
+
+    companion object {
+        fun fromWire(raw: String?): PortForwardType {
+            val clean = raw?.trim()?.lowercase(Locale.US) ?: return LOCAL
+            return entries.firstOrNull { it.wire == clean } ?: LOCAL
+        }
+    }
+}
+
 data class PortForwardRule(
     val id: String,
     val name: String,
     val hostId: String,
     val bindHost: String = "127.0.0.1",
     val localPort: Int,
-    val remoteHost: String,
-    val remotePort: Int,
+    val remoteHost: String = "127.0.0.1",
+    val remotePort: Int = 1080,
+    val type: PortForwardType = PortForwardType.LOCAL,
 ) {
     val summary: String
-        get() = "$bindHost:$localPort → $remoteHost:$remotePort"
+        get() = when (type) {
+            PortForwardType.LOCAL -> "-L $bindHost:$localPort → $remoteHost:$remotePort"
+            PortForwardType.REMOTE -> "-R $bindHost:$localPort → $remoteHost:$remotePort"
+            PortForwardType.DYNAMIC -> "-D $bindHost:$localPort (SOCKS5)"
+        }
 }
 
 data class KnownHostPin(
@@ -237,3 +263,55 @@ data class TeamSharedHost(
     val trustKey: String
         get() = HostPolicy.canonicalTrustKey(hostname, port)
 }
+
+enum class DuressCloudAction(val wireMode: String, val hideHours: Int) {
+    NONE("none", 0),
+    HIDE_72H("hide", 72),
+    PURGE("purge", 0);
+
+    companion object {
+        fun fromId(raw: String?): DuressCloudAction =
+            entries.firstOrNull { it.name == raw } ?: NONE
+    }
+}
+
+data class CloudBackupVersionItem(
+    val revision: String,
+    val version: Int,
+    val sizeBytes: Long,
+    val current: Boolean,
+    val updatedBy: String?,
+    val updatedAtEpochMs: Long?,
+)
+
+data class ServerStatsSnapshot(
+    val kernel: String,
+    val uptimeSummary: String,
+    val loadAvg: String,
+    val memTotalMb: Long,
+    val memUsedMb: Long,
+    val diskTotalGb: Double,
+    val diskUsedGb: Double,
+) {
+    val memFraction: Float
+        get() = if (memTotalMb > 0L) {
+            (memUsedMb.toFloat() / memTotalMb.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+    val diskFraction: Float
+        get() = if (diskTotalGb > 0.0) {
+            (diskUsedGb / diskTotalGb).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+}
+
+data class ImportedSshConfigHost(
+    val alias: String,
+    val hostname: String,
+    val port: Int,
+    val username: String,
+    val proxyJumpAlias: String?,
+)

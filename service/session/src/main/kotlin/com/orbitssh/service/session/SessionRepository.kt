@@ -6,9 +6,11 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import com.orbitssh.core.bridge.HostKeyApproval
+import com.orbitssh.core.bridge.KeyboardInteractiveApproval
 import com.orbitssh.core.bridge.SshCredential
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.PortForwardRule
+import com.orbitssh.core.model.ServerStatsSnapshot
 import com.orbitssh.core.model.TerminalThemeId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +42,21 @@ interface SessionRepository {
         theme: TerminalThemeId,
         jumpHost: HostProfile? = null,
         jumpCredential: SshCredential? = null,
+        hostTotpUri: String? = null,
+        jumpTotpUri: String? = null,
+        interactiveApproval: KeyboardInteractiveApproval? = null,
+    ): LiveSshSession
+
+    suspend fun reconnectSession(
+        sessionId: String,
+        host: HostProfile,
+        credential: SshCredential,
+        approval: HostKeyApproval,
+        jumpHost: HostProfile? = null,
+        jumpCredential: SshCredential? = null,
+        hostTotpUri: String? = null,
+        jumpTotpUri: String? = null,
+        interactiveApproval: KeyboardInteractiveApproval? = null,
     ): LiveSshSession
 
     fun applyThemeToAll(theme: TerminalThemeId)
@@ -49,6 +66,7 @@ interface SessionRepository {
 
     suspend fun startLocalForward(rule: PortForwardRule): Result<Int>
     fun stopLocalForward(ruleId: String)
+    suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot>
 
     suspend fun openOrRefreshSftp(sessionId: String, path: String? = null)
     suspend fun readSftpText(sessionId: String, path: String): Result<String>
@@ -128,6 +146,9 @@ class AndroidSessionRepository(
         theme: TerminalThemeId,
         jumpHost: HostProfile?,
         jumpCredential: SshCredential?,
+        hostTotpUri: String?,
+        jumpTotpUri: String?,
+        interactiveApproval: KeyboardInteractiveApproval?,
     ): LiveSshSession {
         return awaitService().connectAndOpenSession(
             host = host,
@@ -136,6 +157,33 @@ class AndroidSessionRepository(
             theme = theme,
             jumpHost = jumpHost,
             jumpCredential = jumpCredential,
+            hostTotpUri = hostTotpUri,
+            jumpTotpUri = jumpTotpUri,
+            interactiveApproval = interactiveApproval,
+        )
+    }
+
+    override suspend fun reconnectSession(
+        sessionId: String,
+        host: HostProfile,
+        credential: SshCredential,
+        approval: HostKeyApproval,
+        jumpHost: HostProfile?,
+        jumpCredential: SshCredential?,
+        hostTotpUri: String?,
+        jumpTotpUri: String?,
+        interactiveApproval: KeyboardInteractiveApproval?,
+    ): LiveSshSession {
+        return awaitService().reconnectSession(
+            sessionId = sessionId,
+            host = host,
+            credential = credential,
+            approval = approval,
+            jumpHost = jumpHost,
+            jumpCredential = jumpCredential,
+            hostTotpUri = hostTotpUri,
+            jumpTotpUri = jumpTotpUri,
+            interactiveApproval = interactiveApproval,
         )
     }
 
@@ -164,6 +212,11 @@ class AndroidSessionRepository(
 
     override fun stopLocalForward(ruleId: String) {
         serviceRef.value?.stopLocalForward(ruleId)
+    }
+
+    override suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> {
+        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
+        return svc.probeServerStats(sessionId)
     }
 
     override suspend fun openOrRefreshSftp(sessionId: String, path: String?) {
@@ -242,6 +295,25 @@ class NoOpSessionRepository : SessionRepository {
         theme: TerminalThemeId,
         jumpHost: HostProfile?,
         jumpCredential: SshCredential?,
+        hostTotpUri: String?,
+        jumpTotpUri: String?,
+        interactiveApproval: KeyboardInteractiveApproval?,
+    ): LiveSshSession {
+        credential.close()
+        jumpCredential?.close()
+        throw UnsupportedOperationException("NoOpSessionRepository")
+    }
+
+    override suspend fun reconnectSession(
+        sessionId: String,
+        host: HostProfile,
+        credential: SshCredential,
+        approval: HostKeyApproval,
+        jumpHost: HostProfile?,
+        jumpCredential: SshCredential?,
+        hostTotpUri: String?,
+        jumpTotpUri: String?,
+        interactiveApproval: KeyboardInteractiveApproval?,
     ): LiveSshSession {
         credential.close()
         jumpCredential?.close()
@@ -259,6 +331,8 @@ class NoOpSessionRepository : SessionRepository {
         Result.failure(UnsupportedOperationException())
 
     override fun stopLocalForward(ruleId: String) = Unit
+    override suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> =
+        Result.failure(UnsupportedOperationException())
     override suspend fun openOrRefreshSftp(sessionId: String, path: String?) = Unit
     override suspend fun readSftpText(sessionId: String, path: String): Result<String> =
         Result.failure(UnsupportedOperationException())

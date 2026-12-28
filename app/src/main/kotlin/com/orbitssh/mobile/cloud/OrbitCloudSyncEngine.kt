@@ -2,6 +2,8 @@ package com.orbitssh.mobile.cloud
 
 import com.orbitssh.core.bridge.OrbitCoreBridge
 import com.orbitssh.core.bridge.SshCredential
+import com.orbitssh.core.model.CloudBackupVersionItem
+import com.orbitssh.core.model.DuressCloudAction
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.KeychainKey
@@ -10,6 +12,7 @@ import com.orbitssh.core.model.KnownHostPin
 import com.orbitssh.core.model.OrbitCloudAccountState
 import com.orbitssh.core.model.OrbitTeamSummary
 import com.orbitssh.core.model.PortForwardRule
+import com.orbitssh.core.model.PortForwardType
 import com.orbitssh.core.model.SnippetItem
 import com.orbitssh.core.model.TeamSharedHost
 import com.orbitssh.core.storage.NewSyncedKeyRecord
@@ -26,6 +29,8 @@ import uniffi.orbitssh_core.CloudSyncPin
 import uniffi.orbitssh_core.CloudSyncSnippet
 import uniffi.orbitssh_core.LocalVaultSyncInput
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 data class SyncCycleSummary(
@@ -127,6 +132,171 @@ class OrbitCloudSyncEngine(
 
     fun clearUnlockedTeams() {
         cachedTeamEnvelopes.clear()
+    }
+
+    suspend fun fetchBackupVersions(): List<CloudBackupVersionItem> {
+        val snap = storage.loadSnapshot()
+        if (snap.cloudAccount == null) {
+            throw OrbitCloudException(OrbitCloudErrorCode.SESSION_EXPIRED, "Not signed in to Orbit Cloud")
+        }
+        val tokenBytes = storage.readCloudBearerTokenUtf8()
+            ?: throw OrbitCloudException(OrbitCloudErrorCode.SESSION_EXPIRED, "Cloud session token missing")
+        try {
+            val token = String(tokenBytes, StandardCharsets.UTF_8)
+            return transport.listBackupVersions(token)
+        } finally {
+            tokenBytes.fill(0)
+        }
+    }
+
+    suspend fun restoreBackupVersion(
+        revision: String,
+        masterPasswordChars: CharArray?,
+    ): SyncCycleSummary = syncMutex.withLock {
+        val snap = storage.loadSnapshot()
+        val account = snap.cloudAccount
+            ?: throw OrbitCloudException(OrbitCloudErrorCode.SESSION_EXPIRED, "Not signed in to Orbit Cloud")
+        val tokenBytes = storage.readCloudBearerTokenUtf8()
+            ?: throw OrbitCloudException(OrbitCloudErrorCode.SESSION_EXPIRED, "Cloud session token missing")
+        val masterBytes: ByteArray = if (masterPasswordChars != null && masterPasswordChars.isNotEmpty()) {
+            OrbitViewModel.charsToUtf8Bytes(masterPasswordChars)
+        } else {
+            storage.readCloudMasterPasswordUtf8()
+                ?: run {
+                    tokenBytes.fill(0)
+                    throw OrbitCloudException(OrbitCloudErrorCode.DECRYPT_FAILED, "Master password required")
+                }
+        }
+
+        try {
+            val token = String(tokenBytes, StandardCharsets.UTF_8)
+            val historicalFile = transport.downloadBackupVersion(token, revision)
+            val historicalJson = try {
+                coreBridge.decryptPersonalVaultPayload(
+                    masterPasswordUtf8 = masterBytes,
+                    ivB64 = historicalFile.meta.ivB64,
+                    saltB64 = historicalFile.meta.saltB64,
+                    kdf = historicalFile.meta.kdf,
+                    kdfIterations = historicalFile.meta.kdfIterations,
+                    payloadB64 = historicalFile.payloadB64,
+                )
+            } catch (_: Throwable) {
+                throw OrbitCloudException(
+                    OrbitCloudErrorCode.DECRYPT_FAILED,
+                    "Incorrect vault master password",
+                )
+            }
+
+            val parsed = coreBridge.parseSyncPayload(historicalJson)
+            try {
+                val headState = transport.downloadPersonalVault(token, null)
+                val (currentEtag, currentVersion) = when (headState) {
+                    is RemotePersonalVaultResponse.Empty -> null to 0
+                    is RemotePersonalVaultResponse.NotModified -> headState.etag to (account.lastSyncedVersion ?: 1)
+                    is RemotePersonalVaultResponse.Present -> headState.etag to headState.syncedFile.meta.version
+                }
+                val now = clockEpochMs()
+                val nextVersion = maxOf(currentVersion, historicalFile.meta.version) + 1
+                val encryptedBlob = coreBridge.encryptPersonalVaultPayload(
+                    masterPasswordUtf8 = masterBytes,
+                    plaintextJson = historicalJson,
+                )
+                val outgoingFile = OrbitSyncedFile(
+                    meta = OrbitSyncedFileMeta(
+                        version = nextVersion,
+                        updatedAt = now,
+                        deviceId = account.deviceId,
+                        deviceName = "OrbitSSH (Android)",
+                        appVersion = appVersion,
+                        ivB64 = encryptedBlob.ivB64,
+                        saltB64 = encryptedBlob.saltB64,
+                        algorithm = "AES-256-GCM",
+                        kdf = encryptedBlob.kdf,
+                        kdfIterations = encryptedBlob.kdfIterations.toInt(),
+                        syncSchemaVersion = if (parsed.hasConvergentV2) 2 else historicalFile.meta.syncSchemaVersion,
+                    ),
+                    payloadB64 = encryptedBlob.payloadB64,
+                )
+                val newEtag = transport.uploadPersonalVault(
+                    token = token,
+                    deviceHeader = "Android ${account.deviceId.take(8)}",
+                    syncedFile = outgoingFile,
+                    expectedEtag = currentEtag,
+                )
+                val updatedAccount = account.copy(
+                    lastSyncedAtEpochMs = now,
+                    lastSyncedEtag = newEtag,
+                    lastSyncedVersion = nextVersion,
+                )
+                persistMergedCloudVault(
+                    parsed = parsed,
+                    updatedAccount = updatedAccount,
+                    newBaselineJson = historicalJson,
+                )
+                return SyncCycleSummary(
+                    updatedAccount = updatedAccount,
+                    uploadedChanges = true,
+                    hostCount = parsed.hosts.size,
+                    keyCount = parsed.keys.size,
+                )
+            } finally {
+                parsed.keys.forEach { it.privateKeyUtf8.fill(0) }
+                parsed.passwords.forEach { it.passwordUtf8.fill(0) }
+                parsed.hosts.forEach { it.inlinePasswordUtf8?.fill(0) }
+            }
+        } finally {
+            tokenBytes.fill(0)
+            masterBytes.fill(0)
+        }
+    }
+
+    suspend fun configureDuressCloudProtection(action: DuressCloudAction) {
+        val snap = storage.loadSnapshot()
+        if (snap.cloudAccount == null) {
+            throw OrbitCloudException(OrbitCloudErrorCode.SESSION_EXPIRED, "Sign in to Orbit Cloud first")
+        }
+        val tokenBytes = storage.readCloudBearerTokenUtf8()
+            ?: throw OrbitCloudException(OrbitCloudErrorCode.SESSION_EXPIRED, "Cloud session token missing")
+        var ticketBytes: ByteArray? = null
+        try {
+            val token = String(tokenBytes, StandardCharsets.UTF_8)
+            val rawDeviceId = storage.getOrCreateDeviceId()
+            val protectionDeviceId = deriveProtectionDeviceId48Hex(rawDeviceId)
+            val ticket = transport.prepareDuressProtection(
+                token = token,
+                protectionDeviceId48Hex = protectionDeviceId,
+                action = action,
+            )
+            ticketBytes = ticket?.toByteArray(StandardCharsets.UTF_8)
+            storage.saveDuressCloudProtection(action, ticketBytes)
+        } finally {
+            tokenBytes.fill(0)
+            ticketBytes?.fill(0)
+        }
+    }
+
+    suspend fun activateDuressProtectionIfConfigured(): Boolean {
+        val ticketBytes = storage.readDuressCloudTicketUtf8() ?: return false
+        return try {
+            val ticket = String(ticketBytes, StandardCharsets.UTF_8)
+            val activated = runCatching { transport.activateDuressProtection(ticket) }.getOrDefault(false)
+            if (activated) {
+                storage.clearDuressCloudTicket()
+            }
+            activated
+        } finally {
+            ticketBytes.fill(0)
+        }
+    }
+
+    private fun deriveProtectionDeviceId48Hex(deviceId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("orbit-duress-protection:$deviceId".toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder(64)
+        for (b in digest) {
+            sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+        }
+        return sb.substring(0, 48)
     }
 
     suspend fun syncPersonalVault(
@@ -514,6 +684,12 @@ class OrbitCloudSyncEngine(
             )
         }
         val cloudHosts = snap.hosts.map { h ->
+            val totpBytes = storage.readHostTotpUriUtf8(h.id)
+            val totpStr = try {
+                totpBytes?.let { String(it, StandardCharsets.UTF_8) }?.takeIf { it.isNotBlank() }
+            } finally {
+                totpBytes?.fill(0)
+            }
             CloudSyncHost(
                 id = h.id,
                 name = h.name,
@@ -528,6 +704,8 @@ class OrbitCloudSyncEngine(
                 authPasswordId = h.authPasswordId,
                 inlinePasswordUtf8 = null,
                 jumpHostId = h.jumpHostId,
+                keepaliveIntervalSecs = h.keepaliveIntervalSecs.coerceIn(0, 300).toUInt(),
+                totpUri = totpStr,
             )
         }
         val cloudSnippets = snap.snippets.map { s ->
@@ -542,6 +720,7 @@ class OrbitCloudSyncEngine(
             CloudSyncForward(
                 id = f.id,
                 name = f.name,
+                forwardType = f.type.wire,
                 hostId = f.hostId,
                 bindHost = f.bindHost,
                 localPort = f.localPort.coerceIn(1, 65535).toUShort(),
@@ -581,9 +760,14 @@ class OrbitCloudSyncEngine(
         updatedAccount: OrbitCloudAccountState,
         newBaselineJson: String,
     ) {
+        val hostTotpUrisUtf8 = linkedMapOf<String, ByteArray>()
         val hosts = parsed.hosts.map { h ->
             val mappedGroup = HostGroup.fromId(h.groupRaw)
             val customRaw = h.groupRaw.takeIf { it.isNotBlank() && it != mappedGroup.id }
+            val cleanTotp = h.totpUri?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanTotp != null) {
+                hostTotpUrisUtf8[h.id] = cleanTotp.toByteArray(StandardCharsets.UTF_8)
+            }
             HostProfile(
                 id = h.id,
                 name = h.name,
@@ -598,6 +782,8 @@ class OrbitCloudSyncEngine(
                 authKeyId = h.authKeyId,
                 authPasswordId = h.authPasswordId,
                 jumpHostId = h.jumpHostId,
+                keepaliveIntervalSecs = h.keepaliveIntervalSecs.toInt().coerceIn(0, 300),
+                hasTotp = cleanTotp != null,
             )
         }
         val keys = parsed.keys.map { k ->
@@ -642,6 +828,7 @@ class OrbitCloudSyncEngine(
                 localPort = f.localPort.toInt(),
                 remoteHost = f.remoteHost,
                 remotePort = f.remotePort.toInt(),
+                type = PortForwardType.fromWire(f.forwardType),
             )
         }
         val pins = parsed.pins.map { p ->
@@ -656,6 +843,7 @@ class OrbitCloudSyncEngine(
         try {
             storage.applyMergedCloudVault(
                 hosts = hosts,
+                hostTotpUrisUtf8 = hostTotpUrisUtf8,
                 keys = keys,
                 passwords = passwords,
                 snippets = snippets,
@@ -666,6 +854,7 @@ class OrbitCloudSyncEngine(
             )
         } finally {
             baselineBytes.fill(0)
+            hostTotpUrisUtf8.values.forEach { it.fill(0) }
         }
     }
 

@@ -66,15 +66,27 @@ jobs:
         working-directory: rust
         run: cargo test --locked
 
-      - name: Run Gradle unit tests, Lint, Debug APK & R8-minified Release APK (auto-builds Rust)
+      - name: Provision release signing keystore if configured
+        env:
+          KEYSTORE_B64: ${{ secrets.ORBITSSH_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ]; then
+            KS_PATH="${RUNNER_TEMP}/orbitssh-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            echo "ORBITSSH_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Gradle unit tests, Lint across all modules, Debug APK & R8-minified Release APK
+        env:
+          ORBITSSH_KEYSTORE_PASSWORD: ${{ secrets.ORBITSSH_KEYSTORE_PASSWORD }}
+          ORBITSSH_KEY_ALIAS: ${{ secrets.ORBITSSH_KEY_ALIAS }}
+          ORBITSSH_KEY_PASSWORD: ${{ secrets.ORBITSSH_KEY_PASSWORD }}
         run: >-
           ./gradlew --no-daemon --console=plain
-          :core:model:test
-          :core:storage:testDebugUnitTest
-          :core:terminal:testDebugUnitTest
-          :service:session:testDebugUnitTest
-          :app:testDebugUnitTest
-          :app:lintDebug
+          test
+          lintDebug
           :app:assembleDebug
           :app:assembleRelease
 
@@ -118,3 +130,7 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Wipe temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/orbitssh-release.jks"

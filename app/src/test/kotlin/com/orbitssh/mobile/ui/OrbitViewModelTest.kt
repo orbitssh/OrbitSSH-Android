@@ -5,6 +5,8 @@ import com.orbitssh.core.model.HostFilter
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostKeyTrustOutcome
 import com.orbitssh.core.model.HostProfile
+import com.orbitssh.core.model.ImportedSshConfigHost
+import com.orbitssh.core.model.PortForwardType
 import com.orbitssh.core.storage.InMemoryVaultStorage
 import com.orbitssh.service.session.NoOpSessionRepository
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +29,13 @@ class OrbitViewModelTest {
 
     private class FakeCoreBridge : OrbitCoreBridge() {
         override suspend fun loadCoreVersion(): String = "0.1.0-test"
+
+        override suspend fun parseSshConfig(configText: String): List<ImportedSshConfigHost> {
+            return listOf(
+                ImportedSshConfigHost("bastion", "203.0.113.10", 22, "ec2-user", null),
+                ImportedSshConfigHost("prod-worker", "10.20.1.19", 2222, "ops", "bastion"),
+            )
+        }
     }
 
     @Before
@@ -147,5 +156,30 @@ class OrbitViewModelTest {
         assertFalse(vm.state.value.workspaceLocked)
         assertFalse(vm.state.value.alternateWorkspaceActive)
         assertEquals(1, vm.state.value.visibleHosts.size)
+    }
+
+    @Test
+    fun importsSshConfigWithProxyJumpWiringAndAllThreeForwardTypes() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        val vm = OrbitViewModel(store, NoOpSessionRepository(), FakeCoreBridge(), ioDispatcher = testDispatcher)
+        advanceUntilIdle()
+
+        vm.importOpenSshConfig("Host bastion\n  HostName 203.0.113.10", { "IMPORTED:$it" }, "EMPTY")
+        advanceUntilIdle()
+        assertEquals("IMPORTED:2", vm.state.value.bannerMessage)
+        assertEquals(2, vm.state.value.hosts.size)
+        val bastion = vm.state.value.hosts.first { it.name == "bastion" }
+        val worker = vm.state.value.hosts.first { it.name == "prod-worker" }
+        assertEquals(bastion.id, worker.jumpHostId)
+
+        vm.addForwardRule(PortForwardType.LOCAL, "pg", worker.id, "127.0.0.1", 15432, "127.0.0.1", 5432)
+        vm.addForwardRule(PortForwardType.DYNAMIC, "socks", worker.id, "127.0.0.1", 1080, "", 0)
+        vm.addForwardRule(PortForwardType.REMOTE, "expose", worker.id, "0.0.0.0", 80, "127.0.0.1", 8080)
+        advanceUntilIdle()
+        assertEquals(3, vm.state.value.forwards.size)
+        assertEquals(
+            setOf(PortForwardType.LOCAL, PortForwardType.DYNAMIC, PortForwardType.REMOTE),
+            vm.state.value.forwards.map { it.type }.toSet(),
+        )
     }
 }

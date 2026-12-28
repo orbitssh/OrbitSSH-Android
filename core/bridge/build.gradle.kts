@@ -17,6 +17,7 @@ val buildRustAndroid by tasks.registering(Exec::class) {
     inputs.file(rootProject.file("scripts/build-rust-android.sh"))
     inputs.dir(rootProject.file("rust/orbitssh-core/src"))
     inputs.file(rootProject.file("rust/orbitssh-core/Cargo.toml"))
+    inputs.file(rootProject.file("rust/orbitssh-core/uniffi.toml"))
     inputs.dir(rootProject.file("rust/uniffi-bindgen/src"))
     inputs.file(rootProject.file("rust/uniffi-bindgen/Cargo.toml"))
     inputs.property("abis", abisProp)
@@ -55,6 +56,7 @@ kotlin {
 
 dependencies {
     api(project(":core:model"))
+    implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
     implementation("${libs.jna.android.get()}@aar")
 }

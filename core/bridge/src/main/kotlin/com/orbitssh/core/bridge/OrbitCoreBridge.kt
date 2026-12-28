@@ -1,7 +1,12 @@
 package com.orbitssh.core.bridge
 
+import com.orbitssh.core.model.ImportedSshConfigHost
 import com.orbitssh.core.model.KeychainKey
+import com.orbitssh.core.model.PortForwardRule
+import com.orbitssh.core.model.PortForwardType
 import com.orbitssh.core.model.RemoteFileEntry
+import com.orbitssh.core.model.ServerStatsSnapshot
+import com.orbitssh.core.model.SshKeyAlgorithmOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.orbitssh_core.DecryptedTeamHostSecret
@@ -11,6 +16,8 @@ import uniffi.orbitssh_core.GeneratedTeamIdentity
 import uniffi.orbitssh_core.HostKeyDecision
 import uniffi.orbitssh_core.HostKeyInfo
 import uniffi.orbitssh_core.HostKeyVerifierCallback
+import uniffi.orbitssh_core.KeyboardInteractiveCallback
+import uniffi.orbitssh_core.KeyboardInteractivePrompt
 import uniffi.orbitssh_core.LocalVaultSyncInput
 import uniffi.orbitssh_core.MergedCloudVaultOutput
 import uniffi.orbitssh_core.OrbitPortForward
@@ -22,7 +29,9 @@ import uniffi.orbitssh_core.OrbitSshSession
 import uniffi.orbitssh_core.ParsedCloudVault
 import uniffi.orbitssh_core.SshAuthMethod
 import uniffi.orbitssh_core.SshConnectConfig
+import uniffi.orbitssh_core.SshKeyGenAlgorithm
 import uniffi.orbitssh_core.TerminalOutputListener
+import uniffi.orbitssh_core.TotpCodeResult
 import uniffi.orbitssh_core.coreVersion
 import uniffi.orbitssh_core.createOrbitTeamIdentity
 import uniffi.orbitssh_core.decryptOrbitPersonalPayload
@@ -31,8 +40,12 @@ import uniffi.orbitssh_core.decryptOrbitTeamHosts
 import uniffi.orbitssh_core.deriveOrbitAuthKey
 import uniffi.orbitssh_core.encryptOrbitPersonalPayload
 import uniffi.orbitssh_core.generateEd25519Key
+import uniffi.orbitssh_core.generateHostTotpCode
+import uniffi.orbitssh_core.generateSshKey
 import uniffi.orbitssh_core.inspectPrivateKey
 import uniffi.orbitssh_core.mergeAndBuildOrbitSyncPayload
+import uniffi.orbitssh_core.normalizeHostTotpUri
+import uniffi.orbitssh_core.parseOpensshConfig
 import uniffi.orbitssh_core.parseOrbitSyncPayload
 import uniffi.orbitssh_core.verifyOrbitTeamIdentity
 import java.io.Closeable
@@ -73,6 +86,20 @@ interface HostKeyApproval {
     suspend fun verify(host: String, port: Int, algorithm: String, fingerprintSha256: String): HostKeyDecision
 }
 
+data class SshInteractivePromptItem(
+    val prompt: String,
+    val echo: Boolean,
+)
+
+interface KeyboardInteractiveApproval {
+    suspend fun respond(
+        host: String,
+        name: String,
+        instructions: String,
+        prompts: List<SshInteractivePromptItem>,
+    ): List<String>
+}
+
 open class OrbitCoreBridge {
     private val client: OrbitSshClient by lazy { OrbitSshClient() }
 
@@ -81,18 +108,54 @@ open class OrbitCoreBridge {
     }
 
     open suspend fun generateEd25519(name: String, comment: String = "android@orbitssh"): GeneratedKeyResult =
+        generateKey(SshKeyAlgorithmOption.ED25519, name, comment)
+
+    open suspend fun generateKey(
+        algorithm: SshKeyAlgorithmOption,
+        name: String,
+        comment: String = "android@orbitssh",
+    ): GeneratedKeyResult = withContext(Dispatchers.Default) {
+        val ffiAlg = when (algorithm) {
+            SshKeyAlgorithmOption.ED25519 -> SshKeyGenAlgorithm.ED25519
+            SshKeyAlgorithmOption.ECDSA_P256 -> SshKeyGenAlgorithm.ECDSA_P256
+            SshKeyAlgorithmOption.RSA -> SshKeyGenAlgorithm.RSA
+        }
+        val generated = generateSshKey(ffiAlg, comment)
+        GeneratedKeyResult(
+            metadata = KeychainKey(
+                id = "k-${UUID.randomUUID()}",
+                name = name,
+                algorithm = generated.algorithm,
+                fingerprintSha256 = generated.fingerprintSha256,
+                publicKeyOpenSsh = generated.publicKeyOpenssh,
+            ),
+            privateKeyUtf8 = generated.privateKeyOpenssh,
+        )
+    }
+
+    open suspend fun normalizeTotpUri(label: String, rawUriOrSecret: String): String =
         withContext(Dispatchers.Default) {
-            val generated = generateEd25519Key(comment)
-            GeneratedKeyResult(
-                metadata = KeychainKey(
-                    id = "k-${UUID.randomUUID()}",
-                    name = name,
-                    algorithm = generated.algorithm,
-                    fingerprintSha256 = generated.fingerprintSha256,
-                    publicKeyOpenSsh = generated.publicKeyOpenssh,
-                ),
-                privateKeyUtf8 = generated.privateKeyOpenssh,
-            )
+            normalizeHostTotpUri(label, rawUriOrSecret)
+        }
+
+    open suspend fun computeHostTotpCode(
+        totpUri: String,
+        unixTimeSecs: Long = System.currentTimeMillis() / 1000L,
+    ): TotpCodeResult = withContext(Dispatchers.Default) {
+        generateHostTotpCode(totpUri, unixTimeSecs.coerceAtLeast(0L).toULong())
+    }
+
+    open suspend fun parseSshConfig(configText: String): List<ImportedSshConfigHost> =
+        withContext(Dispatchers.Default) {
+            parseOpensshConfig(configText).map { h ->
+                ImportedSshConfigHost(
+                    alias = h.alias,
+                    hostname = h.hostname,
+                    port = h.port.toInt(),
+                    username = h.username,
+                    proxyJumpAlias = h.proxyJumpAlias,
+                )
+            }
         }
 
     open suspend fun inspectAndBuildKeyMetadata(
@@ -125,6 +188,9 @@ open class OrbitCoreBridge {
         approval: HostKeyApproval,
         jumpSession: OrbitSshSession? = null,
         timeoutSecs: Long = 20L,
+        keepaliveIntervalSecs: Int = 15,
+        totpUri: String? = null,
+        interactiveApproval: KeyboardInteractiveApproval? = null,
     ): OrbitSshSession {
         val auth = when (credential) {
             is SshCredential.Password -> SshAuthMethod.Password(credential.passwordUtf8.copyOf())
@@ -142,17 +208,35 @@ open class OrbitCoreBridge {
                 return approval.verify(host, port.toInt(), info.algorithm, info.fingerprintSha256)
             }
         }
+        val kiCallback: KeyboardInteractiveCallback? = interactiveApproval?.let { ki ->
+            object : KeyboardInteractiveCallback {
+                override suspend fun respond(
+                    name: String,
+                    instructions: String,
+                    prompts: List<KeyboardInteractivePrompt>,
+                ): List<String> {
+                    return ki.respond(
+                        host = host,
+                        name = name,
+                        instructions = instructions,
+                        prompts = prompts.map { SshInteractivePromptItem(it.prompt, it.echo) },
+                    )
+                }
+            }
+        }
         val cfg = SshConnectConfig(
             host = host,
             port = port.toUShort(),
             username = username,
             timeoutSecs = timeoutSecs.toULong(),
+            keepaliveIntervalSecs = keepaliveIntervalSecs.coerceIn(0, 300).toUInt(),
+            totpUri = totpUri?.takeIf { it.isNotBlank() },
         )
         return try {
             if (jumpSession != null) {
-                client.connectViaJump(jumpSession, cfg, auth, callback)
+                client.connectViaJump(jumpSession, cfg, auth, callback, kiCallback)
             } else {
-                client.connect(cfg, auth, callback)
+                client.connect(cfg, auth, callback, kiCallback)
             }
         } finally {
             when (auth) {
@@ -182,6 +266,30 @@ open class OrbitCoreBridge {
         )
     }
 
+    open suspend fun startForward(
+        session: OrbitSshSession,
+        rule: PortForwardRule,
+    ): OrbitPortForward {
+        return when (rule.type) {
+            PortForwardType.LOCAL -> session.startLocalForward(
+                bindHost = rule.bindHost,
+                localPort = rule.localPort.toUShort(),
+                remoteHost = rule.remoteHost,
+                remotePort = rule.remotePort.toUShort(),
+            )
+            PortForwardType.DYNAMIC -> session.startDynamicForward(
+                bindHost = rule.bindHost,
+                localPort = rule.localPort.toUShort(),
+            )
+            PortForwardType.REMOTE -> session.startRemoteForward(
+                remoteBindHost = rule.bindHost,
+                remotePort = rule.localPort.toUShort(),
+                localTargetHost = rule.remoteHost,
+                localTargetPort = rule.remotePort.toUShort(),
+            )
+        }
+    }
+
     open suspend fun startLocalForward(
         session: OrbitSshSession,
         bindHost: String,
@@ -194,6 +302,19 @@ open class OrbitCoreBridge {
             localPort = localPort.toUShort(),
             remoteHost = remoteHost,
             remotePort = remotePort.toUShort(),
+        )
+    }
+
+    open suspend fun probeServerStats(session: OrbitSshSession): ServerStatsSnapshot {
+        val raw = session.probeServerStats()
+        return ServerStatsSnapshot(
+            kernel = raw.kernel,
+            uptimeSummary = raw.uptimeSummary,
+            loadAvg = raw.loadAvg,
+            memTotalMb = raw.memTotalMb.toLong(),
+            memUsedMb = raw.memUsedMb.toLong(),
+            diskTotalGb = raw.diskTotalGb,
+            diskUsedGb = raw.diskUsedGb,
         )
     }
 

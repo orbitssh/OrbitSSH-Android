@@ -43,6 +43,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.orbitssh.core.model.DuressCloudAction
+import com.orbitssh.core.model.RemoteFileEntry
 import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.mobile.R
 import com.orbitssh.mobile.ui.OrbitUiState
@@ -57,6 +59,9 @@ fun SettingsScreen(
     onCloudSignOut: () -> Unit,
     onCloudSyncNow: (masterPassword: String?, rememberMaster: Boolean) -> Unit,
     onCloudUnlockTeams: (accountPassword: String) -> Unit,
+    onCloudLoadHistory: () -> Unit,
+    onCloudRestoreVersion: (revision: String, masterPassword: String?) -> Unit,
+    onConfigureDuressCloudProtection: (DuressCloudAction) -> Unit,
     onSetPrimaryLockPassword: (String) -> Unit,
     onDisableAppLock: () -> Unit,
     onSetDuressPassword: (String) -> Unit,
@@ -71,6 +76,8 @@ fun SettingsScreen(
     var showCloudLoginDialog by remember { mutableStateOf(false) }
     var showMasterPasswordDialog by remember { mutableStateOf(false) }
     var showTeamUnlockDialog by remember { mutableStateOf(false) }
+    var showCloudHistoryDialog by remember { mutableStateOf(false) }
+    var pendingRestoreRevision by remember { mutableStateOf<String?>(null) }
     var showPrimaryLockDialog by remember { mutableStateOf(false) }
     var showDuressDialog by remember { mutableStateOf(false) }
     var showPinsDialog by remember { mutableStateOf(false) }
@@ -265,19 +272,32 @@ fun SettingsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    if (state.hasSavedCloudMasterPassword) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         TextButton(
                                             enabled = !state.cloudBusy,
-                                            onClick = { showMasterPasswordDialog = true },
+                                            onClick = {
+                                                showCloudHistoryDialog = true
+                                                onCloudLoadHistory()
+                                            },
                                         ) {
                                             Text(
-                                                text = stringResource(R.string.cloud_master_title),
-                                                color = OrbitMidnight.Muted,
+                                                text = stringResource(R.string.cloud_history_btn),
+                                                color = OrbitMidnight.Primary,
                                                 fontSize = 12.sp,
                                             )
                                         }
-                                    } else {
-                                        Spacer(Modifier.size(1.dp))
+                                        if (state.hasSavedCloudMasterPassword) {
+                                            TextButton(
+                                                enabled = !state.cloudBusy,
+                                                onClick = { showMasterPasswordDialog = true },
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.cloud_master_title),
+                                                    color = OrbitMidnight.Muted,
+                                                    fontSize = 12.sp,
+                                                )
+                                            }
+                                        }
                                     }
                                     TextButton(
                                         enabled = !state.cloudBusy,
@@ -429,6 +449,63 @@ fun SettingsScreen(
                                     )
                                 }
                                 Text("›", color = OrbitMidnight.Muted, fontSize = 18.sp)
+                            }
+
+                            if (state.hasDuressPassword && state.cloudAccount != null) {
+                                HorizontalDivider(color = OrbitMidnight.Border)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.duress_cloud_title),
+                                        color = OrbitMidnight.Foreground,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.duress_cloud_desc),
+                                        color = OrbitMidnight.Muted,
+                                        fontSize = 11.sp,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        listOf(
+                                            DuressCloudAction.NONE to R.string.duress_cloud_none,
+                                            DuressCloudAction.HIDE_72H to R.string.duress_cloud_hide72h,
+                                            DuressCloudAction.PURGE to R.string.duress_cloud_purge,
+                                        ).forEach { (act, labelRes) ->
+                                            val sel = state.duressCloudAction == act
+                                            Surface(
+                                                onClick = {
+                                                    if (!state.cloudBusy && act != state.duressCloudAction) {
+                                                        onConfigureDuressCloudProtection(act)
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (sel) OrbitMidnight.Primary.copy(alpha = 0.18f) else OrbitMidnight.Control,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (sel) OrbitMidnight.Primary else OrbitMidnight.Border,
+                                                ),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(labelRes),
+                                                        color = if (sel) OrbitMidnight.Primary else OrbitMidnight.Muted,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -878,6 +955,172 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showPinsDialog = false }) {
                     Text(stringResource(R.string.close), color = OrbitMidnight.Primary)
+                }
+            },
+        )
+    }
+
+    if (showCloudHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showCloudHistoryDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Text(
+                    stringResource(R.string.cloud_history_title),
+                    color = OrbitMidnight.Foreground,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                when {
+                    state.cloudHistoryLoading -> {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = OrbitMidnight.Primary, modifier = Modifier.size(26.dp))
+                        }
+                    }
+                    state.cloudHistoryVersions.isEmpty() -> {
+                        Text(
+                            stringResource(R.string.cloud_history_empty),
+                            color = OrbitMidnight.Muted,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(state.cloudHistoryVersions, key = { it.revision }) { ver ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = OrbitMidnight.Canvas,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (ver.current) OrbitMidnight.Primary.copy(alpha = 0.5f) else OrbitMidnight.Border,
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.cloud_history_item_fmt,
+                                                    ver.version,
+                                                    RemoteFileEntry.formatByteCount(ver.sizeBytes),
+                                                ),
+                                                color = OrbitMidnight.Foreground,
+                                                fontSize = 13.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            if (!ver.updatedBy.isNullOrBlank()) {
+                                                Text(
+                                                    text = ver.updatedBy.orEmpty(),
+                                                    color = OrbitMidnight.Muted,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                )
+                                            }
+                                        }
+                                        if (ver.current) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = OrbitMidnight.Primary.copy(alpha = 0.16f),
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.cloud_history_current_badge),
+                                                    color = OrbitMidnight.Primary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        } else {
+                                            TextButton(
+                                                enabled = !state.cloudBusy,
+                                                onClick = {
+                                                    if (state.hasSavedCloudMasterPassword) {
+                                                        showCloudHistoryDialog = false
+                                                        onCloudRestoreVersion(ver.revision, null)
+                                                    } else {
+                                                        pendingRestoreRevision = ver.revision
+                                                    }
+                                                },
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.cloud_history_restore_btn),
+                                                    color = OrbitMidnight.Primary,
+                                                    fontSize = 12.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showCloudHistoryDialog = false }) {
+                    Text(stringResource(R.string.close), color = OrbitMidnight.Primary)
+                }
+            },
+        )
+    }
+
+    val restoreRev = pendingRestoreRevision
+    if (restoreRev != null) {
+        var masterPwd by remember(restoreRev) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pendingRestoreRevision = null },
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Text(
+                    stringResource(R.string.cloud_master_title),
+                    color = OrbitMidnight.Foreground,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = masterPwd,
+                    onValueChange = { masterPwd = it },
+                    label = { Text(stringResource(R.string.cloud_master_label), fontSize = 12.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = settingsFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = masterPwd.isNotEmpty(),
+                    onClick = {
+                        val mp = masterPwd
+                        masterPwd = ""
+                        pendingRestoreRevision = null
+                        showCloudHistoryDialog = false
+                        onCloudRestoreVersion(restoreRev, mp)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Primary,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.cloud_history_restore_btn))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestoreRevision = null }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
                 }
             },
         )

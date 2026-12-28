@@ -59,6 +59,7 @@ fun HostsScreen(
     state: OrbitUiState,
     connectedHostIds: Set<String>,
     onAddHost: () -> Unit,
+    onImportSshConfig: () -> Unit,
     onQuickCloudClick: () -> Unit,
     onQueryChange: (String) -> Unit,
     onFilterSelect: (HostFilter) -> Unit,
@@ -66,6 +67,7 @@ fun HostsScreen(
     onToggleFavorite: (String) -> Unit,
     onConnectHost: (HostProfile, Boolean) -> Unit,
     onConnectTeamHost: (TeamSharedHost, Boolean) -> Unit,
+    onCopyHostTotp: (HostProfile) -> Unit,
     onEditHost: (HostProfile) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -132,18 +134,42 @@ fun HostsScreen(
                 }
                 Spacer(Modifier.width(8.dp))
                 if (!state.alternateWorkspaceActive) {
-                    Surface(
-                        onClick = onAddHost,
-                        shape = RoundedCornerShape(10.dp),
-                        color = OrbitMidnight.Primary,
-                        modifier = Modifier.size(44.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = stringResource(R.string.add_host),
-                                tint = OrbitMidnight.OnPrimary,
-                            )
+                        Surface(
+                            onClick = onImportSshConfig,
+                            shape = RoundedCornerShape(10.dp),
+                            color = OrbitMidnight.Panel,
+                            border = BorderStroke(1.dp, OrbitMidnight.Border),
+                            modifier = Modifier.height(44.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.import_ssh_config_btn),
+                                    color = OrbitMidnight.Foreground,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onAddHost,
+                            shape = RoundedCornerShape(10.dp),
+                            color = OrbitMidnight.Primary,
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = stringResource(R.string.add_host),
+                                    tint = OrbitMidnight.OnPrimary,
+                                )
+                            }
                         }
                     }
                 }
@@ -296,6 +322,7 @@ fun HostsScreen(
                         isPinned = isPinned,
                         onConnect = { onConnectHost(host, false) },
                         onOpenSftp = { onConnectHost(host, true) },
+                        onCopyTotp = { onCopyHostTotp(host) },
                         onEdit = { onEditHost(host) },
                         onToggleFavorite = { onToggleFavorite(host.id) },
                     )
@@ -339,6 +366,7 @@ private fun HostCard(
     isPinned: Boolean,
     onConnect: () -> Unit,
     onOpenSftp: () -> Unit,
+    onCopyTotp: () -> Unit,
     onEdit: () -> Unit,
     onToggleFavorite: () -> Unit,
 ) {
@@ -475,6 +503,22 @@ private fun HostCard(
                 }
                 Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (host.hasTotp) {
+                        Surface(
+                            onClick = onCopyTotp,
+                            shape = RoundedCornerShape(8.dp),
+                            color = OrbitMidnight.Primary.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, OrbitMidnight.Primary.copy(alpha = 0.45f)),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.host_totp_copy_btn),
+                                color = OrbitMidnight.Primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                     Surface(
                         onClick = onOpenSftp,
                         shape = RoundedCornerShape(8.dp),

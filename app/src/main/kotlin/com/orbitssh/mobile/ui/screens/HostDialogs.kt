@@ -1,5 +1,8 @@
 package com.orbitssh.mobile.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -7,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,21 +23,28 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.orbitssh.core.bridge.SshInteractivePromptItem
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostPolicy
 import com.orbitssh.core.model.HostProfile
@@ -41,6 +52,7 @@ import com.orbitssh.core.model.KeychainKey
 import com.orbitssh.core.model.KeychainPassword
 import com.orbitssh.mobile.R
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
+import java.nio.charset.StandardCharsets
 
 @Composable
 fun HostFormDialog(
@@ -59,6 +71,9 @@ fun HostFormDialog(
         authKeyId: String?,
         authPasswordId: String?,
         jumpHostId: String?,
+        keepaliveIntervalSecs: Int,
+        totpInput: String,
+        clearTotp: Boolean,
     ) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
@@ -71,8 +86,12 @@ fun HostFormDialog(
     var authKeyId by remember { mutableStateOf(existing?.authKeyId) }
     var authPasswordId by remember { mutableStateOf(existing?.authPasswordId) }
     var jumpHostId by remember { mutableStateOf(existing?.jumpHostId) }
+    var keepaliveText by remember { mutableStateOf((existing?.keepaliveIntervalSecs ?: 15).toString()) }
+    var totpInput by remember { mutableStateOf("") }
+    var clearTotp by remember { mutableStateOf(false) }
 
     val port = portText.toIntOrNull() ?: 0
+    val keepaliveSecs = (keepaliveText.toIntOrNull() ?: 15).coerceIn(0, 300)
     val valid = HostPolicy.isValidEndpoint(hostname, port, username)
     val candidateJumpHosts = remember(allHosts, existing) {
         allHosts.filter { it.id != existing?.id }
@@ -129,19 +148,59 @@ fun HostFormDialog(
                         modifier = Modifier.weight(1f),
                     )
                 }
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text(stringResource(R.string.label_user), fontSize = 12.sp) },
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text(stringResource(R.string.label_user), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.weight(1.5f),
+                    )
+                    OutlinedTextField(
+                        value = keepaliveText,
+                        onValueChange = { keepaliveText = it.filter(Char::isDigit).take(3) },
+                        label = { Text(stringResource(R.string.label_keepalive_secs), fontSize = 11.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = fieldColors,
+                        modifier = Modifier.weight(1.2f),
+                    )
+                }
                 OutlinedTextField(
                     value = tagsCsv,
                     onValueChange = { tagsCsv = it },
                     label = { Text(stringResource(R.string.label_tags), fontSize = 12.sp) },
                     singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (existing?.hasTotp == true && !clearTotp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.host_totp_configured),
+                            color = OrbitMidnight.Success,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { clearTotp = true }) {
+                            Text(stringResource(R.string.host_totp_clear), color = OrbitMidnight.Danger, fontSize = 11.sp)
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = totpInput,
+                    onValueChange = {
+                        totpInput = it
+                        if (it.isNotBlank()) clearTotp = false
+                    },
+                    label = { Text(stringResource(R.string.label_host_totp), fontSize = 12.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -238,7 +297,20 @@ fun HostFormDialog(
             Button(
                 enabled = valid,
                 onClick = {
-                    onSave(name, hostname, port, username, group, tagsCsv, authKeyId, authPasswordId, jumpHostId)
+                    onSave(
+                        name,
+                        hostname,
+                        port,
+                        username,
+                        group,
+                        tagsCsv,
+                        authKeyId,
+                        authPasswordId,
+                        jumpHostId,
+                        keepaliveSecs,
+                        totpInput,
+                        clearTotp,
+                    )
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),
             ) {
@@ -291,13 +363,14 @@ fun ConnectAuthDialog(
     busy: Boolean,
     error: String?,
     onDismiss: () -> Unit,
-    onSubmit: (secret: String, jumpSecret: String) -> Unit,
+    onSubmit: (secret: String, jumpSecret: String, allowEmptyInteractive: Boolean) -> Unit,
 ) {
     var secret by remember(host.id) { mutableStateOf("") }
     var jumpSecret by remember(host.id, jumpHost?.id) { mutableStateOf("") }
+    var interactiveMfaMode by remember(host.id) { mutableStateOf(host.hasTotp && savedKey == null && savedPassword == null) }
 
-    val mainSatisfied = savedKey != null || savedPassword != null || secret.isNotEmpty()
-    val jumpSatisfied = jumpHost == null || jumpHasSavedCred || jumpSecret.isNotEmpty()
+    val mainSatisfied = savedKey != null || savedPassword != null || secret.isNotEmpty() || interactiveMfaMode
+    val jumpSatisfied = jumpHost == null || jumpHasSavedCred || jumpSecret.isNotEmpty() || interactiveMfaMode
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = OrbitMidnight.Primary,
@@ -352,6 +425,29 @@ fun ConnectAuthDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+                if (savedKey == null && savedPassword == null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.auth_interactive_mfa_mode),
+                            color = OrbitMidnight.Muted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = interactiveMfaMode,
+                            onCheckedChange = { interactiveMfaMode = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = OrbitMidnight.OnPrimary,
+                                checkedTrackColor = OrbitMidnight.Primary,
+                                uncheckedTrackColor = OrbitMidnight.Control,
+                            ),
+                        )
+                    }
+                }
                 if (!error.isNullOrBlank()) {
                     Text(error, color = OrbitMidnight.Danger, fontSize = 12.sp)
                 }
@@ -360,7 +456,7 @@ fun ConnectAuthDialog(
         confirmButton = {
             Button(
                 enabled = !busy && mainSatisfied && jumpSatisfied,
-                onClick = { onSubmit(secret, jumpSecret) },
+                onClick = { onSubmit(secret, jumpSecret, interactiveMfaMode) },
                 colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),
             ) {
                 Text(stringResource(if (busy) R.string.connecting else R.string.connect))
@@ -531,4 +627,165 @@ fun LockOverlayDialog(
             }
         }
     }
+}
+
+@Composable
+fun KeyboardInteractiveChallengeDialog(
+    host: String,
+    name: String,
+    instructions: String,
+    prompts: List<SshInteractivePromptItem>,
+    onCancel: () -> Unit,
+    onSubmit: (List<String>) -> Unit,
+) {
+    val answers = remember(host, prompts) {
+        mutableStateListOf(*Array(prompts.size) { "" })
+    }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = OrbitMidnight.Primary,
+        unfocusedBorderColor = OrbitMidnight.Border,
+        focusedContainerColor = OrbitMidnight.Canvas,
+        unfocusedContainerColor = OrbitMidnight.Canvas,
+        focusedTextColor = OrbitMidnight.Foreground,
+        unfocusedTextColor = OrbitMidnight.Foreground,
+    )
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = OrbitMidnight.Panel,
+        title = {
+            Text(
+                text = name.takeIf { it.isNotBlank() } ?: stringResource(R.string.ki_dialog_default_title),
+                color = OrbitMidnight.Foreground,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(host, color = OrbitMidnight.Primary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                if (instructions.isNotBlank()) {
+                    Text(instructions, color = OrbitMidnight.Muted, fontSize = 12.sp)
+                }
+                prompts.forEachIndexed { idx, item ->
+                    OutlinedTextField(
+                        value = answers.getOrElse(idx) { "" },
+                        onValueChange = { value ->
+                            if (idx < answers.size) answers[idx] = value
+                        },
+                        label = { Text(item.prompt.trim(), fontSize = 12.sp) },
+                        singleLine = true,
+                        visualTransformation = if (item.echo) VisualTransformation.None else PasswordVisualTransformation(),
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(answers.toList()) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = OrbitMidnight.Primary,
+                    contentColor = OrbitMidnight.OnPrimary,
+                ),
+            ) {
+                Text(stringResource(R.string.ki_submit_btn))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+            }
+        },
+    )
+}
+
+@Composable
+fun ImportSshConfigDialog(
+    onDismiss: () -> Unit,
+    onImport: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var configText by remember { mutableStateOf("") }
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val bytes = stream.readBytes()
+                if (bytes.size <= 512 * 1024) {
+                    configText = String(bytes, StandardCharsets.UTF_8)
+                }
+            }
+        }
+    }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = OrbitMidnight.Primary,
+        unfocusedBorderColor = OrbitMidnight.Border,
+        focusedContainerColor = OrbitMidnight.Canvas,
+        unfocusedContainerColor = OrbitMidnight.Canvas,
+        focusedTextColor = OrbitMidnight.Foreground,
+        unfocusedTextColor = OrbitMidnight.Foreground,
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OrbitMidnight.Panel,
+        title = {
+            Text(
+                stringResource(R.string.import_ssh_config_title),
+                color = OrbitMidnight.Foreground,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.import_ssh_config_desc), color = OrbitMidnight.Muted, fontSize = 12.sp)
+                OutlinedButton(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    border = BorderStroke(1.dp, OrbitMidnight.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.import_ssh_config_pick_file), color = OrbitMidnight.Primary, fontSize = 12.sp)
+                }
+                OutlinedTextField(
+                    value = configText,
+                    onValueChange = { configText = it },
+                    placeholder = {
+                        Text(
+                            stringResource(R.string.import_ssh_config_hint),
+                            color = OrbitMidnight.Muted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    },
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(170.dp),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = configText.isNotBlank(),
+                onClick = { onImport(configText) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = OrbitMidnight.Primary,
+                    contentColor = OrbitMidnight.OnPrimary,
+                ),
+            ) {
+                Text(stringResource(R.string.import_ssh_config_submit))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+            }
+        },
+    )
 }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.orbitssh.core.model.AppPreferences
+import com.orbitssh.core.model.DuressCloudAction
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.KeychainKey
@@ -12,6 +13,7 @@ import com.orbitssh.core.model.KeychainPassword
 import com.orbitssh.core.model.KnownHostPin
 import com.orbitssh.core.model.OrbitCloudAccountState
 import com.orbitssh.core.model.PortForwardRule
+import com.orbitssh.core.model.PortForwardType
 import com.orbitssh.core.model.SnippetItem
 import com.orbitssh.core.model.TerminalThemeId
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +35,8 @@ data class VaultSnapshot(
     val hasDuressPassword: Boolean = false,
     val cloudAccount: OrbitCloudAccountState? = null,
     val hasSavedCloudMasterPassword: Boolean = false,
+    val duressCloudAction: DuressCloudAction = DuressCloudAction.NONE,
+    val hasDuressCloudTicket: Boolean = false,
 )
 
 data class NewSyncedKeyRecord(
@@ -51,6 +55,9 @@ interface VaultStorage {
     suspend fun upsertHost(host: HostProfile)
     suspend fun deleteHost(hostId: String)
     suspend fun markHostConnected(hostId: String, timestampMs: Long)
+    suspend fun saveHostTotpUri(hostId: String, totpUriUtf8: ByteArray)
+    suspend fun readHostTotpUriUtf8(hostId: String): ByteArray?
+    suspend fun clearHostTotpUri(hostId: String)
 
     suspend fun pinHostKey(pin: KnownHostPin)
     suspend fun deleteHostPin(trustKey: String)
@@ -89,10 +96,14 @@ interface VaultStorage {
     suspend fun readCloudMasterPasswordUtf8(): ByteArray?
     suspend fun saveCloudBaselineJson(baselineJsonUtf8: ByteArray)
     suspend fun readCloudBaselineJsonUtf8(): ByteArray?
+    suspend fun saveDuressCloudProtection(action: DuressCloudAction, ticketUtf8: ByteArray?)
+    suspend fun readDuressCloudTicketUtf8(): ByteArray?
+    suspend fun clearDuressCloudTicket()
     suspend fun clearCloudSession()
 
     suspend fun applyMergedCloudVault(
         hosts: List<HostProfile>,
+        hostTotpUrisUtf8: Map<String, ByteArray> = emptyMap(),
         keys: List<NewSyncedKeyRecord>,
         passwords: List<NewSyncedPasswordRecord>,
         snippets: List<SnippetItem>,
@@ -133,7 +144,16 @@ class SqliteVaultStorage(
                     last_connected_at INTEGER,
                     auth_key_id TEXT,
                     auth_password_id TEXT,
-                    jump_host_id TEXT
+                    jump_host_id TEXT,
+                    keepalive_secs INTEGER NOT NULL DEFAULT 15
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE host_totp (
+                    host_id TEXT PRIMARY KEY NOT NULL,
+                    encrypted_totp_uri BLOB NOT NULL
                 )
                 """.trimIndent(),
             )
@@ -189,7 +209,8 @@ class SqliteVaultStorage(
                     bind_host TEXT NOT NULL,
                     local_port INTEGER NOT NULL,
                     remote_host TEXT NOT NULL,
-                    remote_port INTEGER NOT NULL
+                    remote_port INTEGER NOT NULL,
+                    forward_type TEXT NOT NULL DEFAULT 'local'
                 )
                 """.trimIndent(),
             )
@@ -221,6 +242,24 @@ class SqliteVaultStorage(
                     db.execSQL("ALTER TABLE hosts ADD COLUMN custom_group_raw TEXT")
                 }
             }
+            if (oldVersion < 3) {
+                runCatching {
+                    db.execSQL("ALTER TABLE hosts ADD COLUMN keepalive_secs INTEGER NOT NULL DEFAULT 15")
+                }
+                runCatching {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS host_totp (
+                            host_id TEXT PRIMARY KEY NOT NULL,
+                            encrypted_totp_uri BLOB NOT NULL
+                        )
+                        """.trimIndent(),
+                    )
+                }
+                runCatching {
+                    db.execSQL("ALTER TABLE port_forwards ADD COLUMN forward_type TEXT NOT NULL DEFAULT 'local'")
+                }
+            }
         }
     }
 
@@ -229,10 +268,19 @@ class SqliteVaultStorage(
             val db = helper.writableDatabase
             val deviceId = ensureDeviceIdLocked(db)
 
+            val totpHostIds = hashSetOf<String>()
+            db.query("host_totp", arrayOf("host_id"), null, null, null, null, null).use { c ->
+                while (c.moveToNext()) {
+                    totpHostIds += c.getString(0)
+                }
+            }
+
             val hosts = mutableListOf<HostProfile>()
             db.query("hosts", null, null, null, null, null, "rowid DESC").use { c ->
                 val customGroupCol = c.getColumnIndex("custom_group_raw")
+                val keepaliveCol = c.getColumnIndex("keepalive_secs")
                 while (c.moveToNext()) {
+                    val id = c.getString(c.getColumnIndexOrThrow("id"))
                     val tagsCsv = c.getString(c.getColumnIndexOrThrow("tags_csv")).orEmpty()
                     val lastCol = c.getColumnIndexOrThrow("last_connected_at")
                     val keyCol = c.getColumnIndexOrThrow("auth_key_id")
@@ -243,8 +291,13 @@ class SqliteVaultStorage(
                     } else {
                         null
                     }
+                    val keepaliveSecs = if (keepaliveCol >= 0 && !c.isNull(keepaliveCol)) {
+                        c.getInt(keepaliveCol).coerceIn(0, 300)
+                    } else {
+                        15
+                    }
                     hosts += HostProfile(
-                        id = c.getString(c.getColumnIndexOrThrow("id")),
+                        id = id,
                         name = c.getString(c.getColumnIndexOrThrow("name")),
                         hostname = c.getString(c.getColumnIndexOrThrow("hostname")),
                         port = c.getInt(c.getColumnIndexOrThrow("port")),
@@ -257,6 +310,8 @@ class SqliteVaultStorage(
                         authKeyId = if (c.isNull(keyCol)) null else c.getString(keyCol),
                         authPasswordId = if (c.isNull(pwdCol)) null else c.getString(pwdCol),
                         jumpHostId = if (c.isNull(jumpCol)) null else c.getString(jumpCol),
+                        keepaliveIntervalSecs = keepaliveSecs,
+                        hasTotp = id in totpHostIds,
                     )
                 }
             }
@@ -329,7 +384,13 @@ class SqliteVaultStorage(
 
             val forwards = mutableListOf<PortForwardRule>()
             db.query("port_forwards", null, null, null, null, null, "rowid DESC").use { c ->
+                val typeCol = c.getColumnIndex("forward_type")
                 while (c.moveToNext()) {
+                    val fType = if (typeCol >= 0 && !c.isNull(typeCol)) {
+                        PortForwardType.fromWire(c.getString(typeCol))
+                    } else {
+                        PortForwardType.LOCAL
+                    }
                     forwards += PortForwardRule(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
                         name = c.getString(c.getColumnIndexOrThrow("name")),
@@ -338,6 +399,7 @@ class SqliteVaultStorage(
                         localPort = c.getInt(c.getColumnIndexOrThrow("local_port")),
                         remoteHost = c.getString(c.getColumnIndexOrThrow("remote_host")),
                         remotePort = c.getInt(c.getColumnIndexOrThrow("remote_port")),
+                        type = fType,
                     )
                 }
             }
@@ -347,6 +409,7 @@ class SqliteVaultStorage(
             var hasDuressLock = false
             var hasCloudToken = false
             var hasCloudMasterPwd = false
+            var hasDuressTicket = false
             db.query("kv_settings", arrayOf("k", "v_text", "v_blob"), null, null, null, null, null).use { c ->
                 while (c.moveToNext()) {
                     val k = c.getString(0)
@@ -355,6 +418,7 @@ class SqliteVaultStorage(
                     if (k == KEY_LOCK_DURESS && !c.isNull(2)) hasDuressLock = true
                     if (k == KEY_CLOUD_TOKEN && !c.isNull(2)) hasCloudToken = true
                     if (k == KEY_CLOUD_MASTER_PWD && !c.isNull(2)) hasCloudMasterPwd = true
+                    if (k == KEY_CLOUD_DURESS_TICKET && !c.isNull(2)) hasDuressTicket = true
                 }
             }
 
@@ -394,6 +458,8 @@ class SqliteVaultStorage(
                 hasDuressPassword = hasDuressLock,
                 cloudAccount = cloudAccount,
                 hasSavedCloudMasterPassword = hasCloudMasterPwd,
+                duressCloudAction = DuressCloudAction.fromId(settingsText[KEY_CLOUD_DURESS_ACTION]),
+                hasDuressCloudTicket = hasDuressTicket,
             )
         }
     }
@@ -414,9 +480,47 @@ class SqliteVaultStorage(
         mutex.withLock {
             val db = helper.writableDatabase
             db.delete("hosts", "id = ?", arrayOf(hostId))
+            db.delete("host_totp", "host_id = ?", arrayOf(hostId))
             db.delete("port_forwards", "host_id = ?", arrayOf(hostId))
             val clearJump = ContentValues().apply { putNull("jump_host_id") }
             db.update("hosts", clearJump, "jump_host_id = ?", arrayOf(hostId))
+            Unit
+        }
+    }
+
+    override suspend fun saveHostTotpUri(hostId: String, totpUriUtf8: ByteArray) = withContext(Dispatchers.IO) {
+        val aad = "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8)
+        val encrypted = cipher.encrypt(totpUriUtf8, aad)
+        mutex.withLock {
+            val cv = ContentValues().apply {
+                put("host_id", hostId)
+                put("encrypted_totp_uri", encrypted)
+            }
+            helper.writableDatabase.insertWithOnConflict("host_totp", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            Unit
+        }
+    }
+
+    override suspend fun readHostTotpUriUtf8(hostId: String): ByteArray? = withContext(Dispatchers.IO) {
+        val blob = mutex.withLock {
+            helper.readableDatabase.query(
+                "host_totp",
+                arrayOf("encrypted_totp_uri"),
+                "host_id = ?",
+                arrayOf(hostId),
+                null,
+                null,
+                null,
+            ).use { c ->
+                if (c.moveToFirst()) c.getBlob(0) else null
+            }
+        } ?: return@withContext null
+        cipher.decrypt(blob, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+    }
+
+    override suspend fun clearHostTotpUri(hostId: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            helper.writableDatabase.delete("host_totp", "host_id = ?", arrayOf(hostId))
             Unit
         }
     }
@@ -727,11 +831,51 @@ class SqliteVaultStorage(
         }
     }
 
+    override suspend fun saveDuressCloudProtection(
+        action: DuressCloudAction,
+        ticketUtf8: ByteArray?,
+    ) = withContext(Dispatchers.IO) {
+        val encTicket = if (action != DuressCloudAction.NONE && ticketUtf8 != null && ticketUtf8.isNotEmpty()) {
+            cipher.encrypt(ticketUtf8, KEY_CLOUD_DURESS_TICKET.toByteArray(StandardCharsets.UTF_8))
+        } else {
+            null
+        }
+        mutex.withLock {
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                putTextSetting(db, KEY_CLOUD_DURESS_ACTION, action.name)
+                if (encTicket != null) {
+                    putBlobSetting(db, KEY_CLOUD_DURESS_TICKET, encTicket)
+                } else {
+                    db.delete("kv_settings", "k = ?", arrayOf(KEY_CLOUD_DURESS_TICKET))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    override suspend fun readDuressCloudTicketUtf8(): ByteArray? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            readEncryptedBlobSettingLocked(helper.readableDatabase, KEY_CLOUD_DURESS_TICKET)
+        }
+    }
+
+    override suspend fun clearDuressCloudTicket() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val db = helper.writableDatabase
+            db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_CLOUD_DURESS_TICKET, KEY_CLOUD_DURESS_ACTION))
+            Unit
+        }
+    }
+
     override suspend fun clearCloudSession() = withContext(Dispatchers.IO) {
         mutex.withLock {
             helper.writableDatabase.delete(
                 "kv_settings",
-                "k IN (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "k IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 arrayOf(
                     KEY_CLOUD_USER_ID,
                     KEY_CLOUD_EMAIL,
@@ -742,6 +886,8 @@ class SqliteVaultStorage(
                     KEY_CLOUD_TOKEN,
                     KEY_CLOUD_MASTER_PWD,
                     KEY_CLOUD_BASELINE,
+                    KEY_CLOUD_DURESS_ACTION,
+                    KEY_CLOUD_DURESS_TICKET,
                 ),
             )
             Unit
@@ -750,6 +896,7 @@ class SqliteVaultStorage(
 
     override suspend fun applyMergedCloudVault(
         hosts: List<HostProfile>,
+        hostTotpUrisUtf8: Map<String, ByteArray>,
         keys: List<NewSyncedKeyRecord>,
         passwords: List<NewSyncedPasswordRecord>,
         snippets: List<SnippetItem>,
@@ -758,6 +905,9 @@ class SqliteVaultStorage(
         updatedAccount: OrbitCloudAccountState,
         newBaselineJsonUtf8: ByteArray,
     ) = withContext(Dispatchers.IO) {
+        val encryptedTotp = hostTotpUrisUtf8.mapValues { (hostId, uriBytes) ->
+            cipher.encrypt(uriBytes, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+        }
         val encryptedKeys = keys.map { rec ->
             rec.metadata to cipher.encrypt(
                 rec.privateKeyUtf8,
@@ -782,6 +932,15 @@ class SqliteVaultStorage(
                 db.delete("hosts", null, null)
                 hosts.asReversed().forEach { h ->
                     db.insertWithOnConflict("hosts", null, hostContentValues(h), SQLiteDatabase.CONFLICT_REPLACE)
+                }
+
+                db.delete("host_totp", null, null)
+                encryptedTotp.forEach { (hostId, enc) ->
+                    val cv = ContentValues().apply {
+                        put("host_id", hostId)
+                        put("encrypted_totp_uri", enc)
+                    }
+                    db.insertWithOnConflict("host_totp", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
                 }
 
                 db.delete("ssh_keys", null, null)
@@ -865,6 +1024,7 @@ class SqliteVaultStorage(
         if (host.authKeyId != null) put("auth_key_id", host.authKeyId) else putNull("auth_key_id")
         if (host.authPasswordId != null) put("auth_password_id", host.authPasswordId) else putNull("auth_password_id")
         if (host.jumpHostId != null) put("jump_host_id", host.jumpHostId) else putNull("jump_host_id")
+        put("keepalive_secs", host.keepaliveIntervalSecs.coerceIn(0, 300))
     }
 
     private fun keyContentValues(metadata: KeychainKey, encrypted: ByteArray) = ContentValues().apply {
@@ -899,6 +1059,7 @@ class SqliteVaultStorage(
         put("local_port", rule.localPort)
         put("remote_host", rule.remoteHost)
         put("remote_port", rule.remotePort)
+        put("forward_type", rule.type.wire)
     }
 
     private fun pinContentValues(pin: KnownHostPin) = ContentValues().apply {
@@ -937,7 +1098,7 @@ class SqliteVaultStorage(
 
     companion object {
         private const val DB_NAME = "orbitssh_vault.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         private const val KEY_DEVICE_ID = "device_id_v1"
         private const val KEY_THEME = "terminal_theme"
@@ -957,6 +1118,8 @@ class SqliteVaultStorage(
         private const val KEY_CLOUD_TOKEN = "cloud_bearer_token"
         private const val KEY_CLOUD_MASTER_PWD = "cloud_master_pwd"
         private const val KEY_CLOUD_BASELINE = "cloud_baseline_json"
+        private const val KEY_CLOUD_DURESS_ACTION = "cloud_duress_action"
+        private const val KEY_CLOUD_DURESS_TICKET = "cloud_duress_ticket"
 
         fun defaultSnippets(): List<SnippetItem> = listOf(
             SnippetItem("sn-df", "Disk usage", "System", "df -h"),
@@ -978,6 +1141,7 @@ class InMemoryVaultStorage(
     private val mutex = Mutex()
     private val deviceId = UUID.randomUUID().toString()
     private val hosts = linkedMapOf<String, HostProfile>()
+    private val hostTotps = linkedMapOf<String, ByteArray>()
     private val pins = linkedMapOf<String, KnownHostPin>()
     private val keys = linkedMapOf<String, Pair<KeychainKey, ByteArray>>()
     private val passwords = linkedMapOf<String, Pair<KeychainPassword, ByteArray>>()
@@ -992,10 +1156,12 @@ class InMemoryVaultStorage(
     private var encryptedCloudToken: ByteArray? = null
     private var encryptedCloudMasterPwd: ByteArray? = null
     private var encryptedCloudBaseline: ByteArray? = null
+    private var duressCloudAction: DuressCloudAction = DuressCloudAction.NONE
+    private var encryptedDuressTicket: ByteArray? = null
 
     override suspend fun loadSnapshot(): VaultSnapshot = mutex.withLock {
         VaultSnapshot(
-            hosts = hosts.values.toList().reversed(),
+            hosts = hosts.values.map { it.copy(hasTotp = hostTotps.containsKey(it.id)) }.reversed(),
             knownHostPins = pins.toMap(),
             keys = keys.values.map { it.first }.reversed(),
             passwords = passwords.values.map { it.first }.sortedByDescending { it.updatedAtEpochMs },
@@ -1006,17 +1172,34 @@ class InMemoryVaultStorage(
             hasDuressPassword = encryptedDuressVerifier != null,
             cloudAccount = if (encryptedCloudToken != null) cloudAccount else null,
             hasSavedCloudMasterPassword = encryptedCloudMasterPwd != null,
+            duressCloudAction = duressCloudAction,
+            hasDuressCloudTicket = encryptedDuressTicket != null,
         )
     }
 
     override suspend fun upsertHost(host: HostProfile) = mutex.withLock {
-        hosts[host.id] = host
+        hosts[host.id] = host.copy(hasTotp = hostTotps.containsKey(host.id))
     }
 
     override suspend fun deleteHost(hostId: String) = mutex.withLock {
         hosts.remove(hostId)
+        hostTotps.remove(hostId)
         forwards.entries.removeIf { it.value.hostId == hostId }
         hosts.replaceAll { _, h -> if (h.jumpHostId == hostId) h.copy(jumpHostId = null) else h }
+    }
+
+    override suspend fun saveHostTotpUri(hostId: String, totpUriUtf8: ByteArray) = mutex.withLock {
+        hostTotps[hostId] = cipher.encrypt(totpUriUtf8, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+    }
+
+    override suspend fun readHostTotpUriUtf8(hostId: String): ByteArray? = mutex.withLock {
+        val blob = hostTotps[hostId] ?: return@withLock null
+        cipher.decrypt(blob, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+    }
+
+    override suspend fun clearHostTotpUri(hostId: String) = mutex.withLock {
+        hostTotps.remove(hostId)
+        Unit
     }
 
     override suspend fun markHostConnected(hostId: String, timestampMs: Long) = mutex.withLock {
@@ -1184,15 +1367,41 @@ class InMemoryVaultStorage(
         encryptedCloudBaseline?.let { cipher.decrypt(it, "cloud_baseline".toByteArray(StandardCharsets.UTF_8)) }
     }
 
+    override suspend fun saveDuressCloudProtection(
+        action: DuressCloudAction,
+        ticketUtf8: ByteArray?,
+    ) = mutex.withLock {
+        duressCloudAction = action
+        encryptedDuressTicket = if (action != DuressCloudAction.NONE && ticketUtf8 != null && ticketUtf8.isNotEmpty()) {
+            cipher.encrypt(ticketUtf8, "cloud_duress_ticket".toByteArray(StandardCharsets.UTF_8))
+        } else {
+            null
+        }
+    }
+
+    override suspend fun readDuressCloudTicketUtf8(): ByteArray? = mutex.withLock {
+        encryptedDuressTicket?.let {
+            cipher.decrypt(it, "cloud_duress_ticket".toByteArray(StandardCharsets.UTF_8))
+        }
+    }
+
+    override suspend fun clearDuressCloudTicket() = mutex.withLock {
+        duressCloudAction = DuressCloudAction.NONE
+        encryptedDuressTicket = null
+    }
+
     override suspend fun clearCloudSession() = mutex.withLock {
         cloudAccount = null
         encryptedCloudToken = null
         encryptedCloudMasterPwd = null
         encryptedCloudBaseline = null
+        duressCloudAction = DuressCloudAction.NONE
+        encryptedDuressTicket = null
     }
 
     override suspend fun applyMergedCloudVault(
         hosts: List<HostProfile>,
+        hostTotpUrisUtf8: Map<String, ByteArray>,
         keys: List<NewSyncedKeyRecord>,
         passwords: List<NewSyncedPasswordRecord>,
         snippets: List<SnippetItem>,
@@ -1201,8 +1410,12 @@ class InMemoryVaultStorage(
         updatedAccount: OrbitCloudAccountState,
         newBaselineJsonUtf8: ByteArray,
     ) = mutex.withLock {
+        this.hostTotps.clear()
+        hostTotpUrisUtf8.forEach { (hostId, uriBytes) ->
+            this.hostTotps[hostId] = cipher.encrypt(uriBytes, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+        }
         this.hosts.clear()
-        hosts.asReversed().forEach { this.hosts[it.id] = it }
+        hosts.asReversed().forEach { this.hosts[it.id] = it.copy(hasTotp = this.hostTotps.containsKey(it.id)) }
 
         this.keys.clear()
         keys.asReversed().forEach { rec ->

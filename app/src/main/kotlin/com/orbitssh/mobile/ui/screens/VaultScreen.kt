@@ -53,7 +53,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orbitssh.core.model.HostPolicy
 import com.orbitssh.core.model.PortForwardRule
+import com.orbitssh.core.model.PortForwardType
 import com.orbitssh.core.model.SnippetItem
+import com.orbitssh.core.model.SshKeyAlgorithmOption
 import com.orbitssh.core.model.VaultSection
 import com.orbitssh.mobile.R
 import com.orbitssh.mobile.ui.OrbitUiState
@@ -64,7 +66,7 @@ fun VaultScreen(
     state: OrbitUiState,
     activeForwards: Map<String, Int>,
     onSelectSection: (VaultSection) -> Unit,
-    onGenerateKey: () -> Unit,
+    onGenerateKey: (algorithm: SshKeyAlgorithmOption, customName: String) -> Unit,
     onImportKey: (name: String, pem: String, passphrase: String) -> Unit,
     onDeleteKey: (String) -> Unit,
     onSavePassword: (label: String, username: String, password: String) -> Unit,
@@ -73,7 +75,15 @@ fun VaultScreen(
     onAddSnippet: (title: String, category: String, command: String) -> Unit,
     onDeleteSnippet: (String) -> Unit,
     onRunSnippet: (SnippetItem) -> Unit,
-    onAddForward: (name: String, hostId: String, bindHost: String, localPort: Int, remoteHost: String, remotePort: Int) -> Unit,
+    onAddForward: (
+        type: PortForwardType,
+        name: String,
+        hostId: String,
+        bindHost: String,
+        localPort: Int,
+        remoteHost: String,
+        remotePort: Int,
+    ) -> Unit,
     onDeleteForward: (String) -> Unit,
     onToggleForward: (PortForwardRule) -> Unit,
     onBannerMessage: (String) -> Unit,
@@ -83,6 +93,7 @@ fun VaultScreen(
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     val hostNames = remember(state.hosts) { state.hosts.associate { it.id to it.name } }
 
+    var showGenerateKeyDialog by remember { mutableStateOf(false) }
     var showImportKeyDialog by remember { mutableStateOf(false) }
     var showAddPasswordDialog by remember { mutableStateOf(false) }
     var showAddSnippetDialog by remember { mutableStateOf(false) }
@@ -187,7 +198,7 @@ fun VaultScreen(
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Surface(
-                                onClick = onGenerateKey,
+                                onClick = { showGenerateKeyDialog = true },
                                 enabled = !state.generatingKey,
                                 shape = RoundedCornerShape(10.dp),
                                 color = OrbitMidnight.Primary,
@@ -471,7 +482,11 @@ fun VaultScreen(
                                                 color = if (enabled) OrbitMidnight.Success.copy(alpha = 0.16f) else OrbitMidnight.Control,
                                             ) {
                                                 Text(
-                                                    text = "L",
+                                                    text = when (rule.type) {
+                                                        PortForwardType.LOCAL -> "L"
+                                                        PortForwardType.DYNAMIC -> "D"
+                                                        PortForwardType.REMOTE -> "R"
+                                                    },
                                                     color = if (enabled) OrbitMidnight.Success else OrbitMidnight.Muted,
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Bold,
@@ -517,6 +532,74 @@ fun VaultScreen(
 
             item { Spacer(Modifier.height(12.dp)) }
         }
+    }
+
+    if (showGenerateKeyDialog) {
+        var selectedAlg by remember { mutableStateOf(SshKeyAlgorithmOption.ED25519) }
+        var keyLabel by remember { mutableStateOf("") }
+        val colors = vaultFieldColors()
+        AlertDialog(
+            onDismissRequest = { showGenerateKeyDialog = false },
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Text(
+                    stringResource(R.string.generate_key_title),
+                    color = OrbitMidnight.Foreground,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.label_key_algorithm), color = OrbitMidnight.Muted, fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SshKeyAlgorithmOption.entries.forEach { opt ->
+                            val active = selectedAlg == opt
+                            Surface(
+                                onClick = { selectedAlg = opt },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (active) OrbitMidnight.Primary.copy(alpha = 0.18f) else OrbitMidnight.Control,
+                                border = BorderStroke(1.dp, if (active) OrbitMidnight.Primary else OrbitMidnight.Border),
+                            ) {
+                                Text(
+                                    text = opt.displayLabel,
+                                    color = if (active) OrbitMidnight.Primary else OrbitMidnight.Muted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = keyLabel,
+                        onValueChange = { keyLabel = it },
+                        label = { Text(stringResource(R.string.label_name), fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onGenerateKey(selectedAlg, keyLabel)
+                        showGenerateKeyDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Primary,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGenerateKeyDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
     }
 
     if (showImportKeyDialog) {
@@ -694,6 +777,7 @@ fun VaultScreen(
     }
 
     if (showAddForwardDialog && state.hosts.isNotEmpty()) {
+        var forwardType by remember { mutableStateOf(PortForwardType.LOCAL) }
         var name by remember { mutableStateOf("") }
         var selectedHostId by remember { mutableStateOf(state.hosts.first().id) }
         var bindHost by remember { mutableStateOf("127.0.0.1") }
@@ -701,8 +785,8 @@ fun VaultScreen(
         var remoteHost by remember { mutableStateOf("127.0.0.1") }
         var remotePortText by remember { mutableStateOf("5432") }
         val lPort = localPortText.toIntOrNull() ?: 0
-        val rPort = remotePortText.toIntOrNull() ?: 0
-        val valid = HostPolicy.isValidLocalForward(bindHost, lPort, remoteHost, rPort)
+        val rPort = if (forwardType == PortForwardType.DYNAMIC) 1080 else (remotePortText.toIntOrNull() ?: 0)
+        val valid = HostPolicy.isValidForward(forwardType, bindHost, lPort, remoteHost, rPort)
         val colors = vaultFieldColors()
 
         AlertDialog(
@@ -711,6 +795,37 @@ fun VaultScreen(
             title = { Text(stringResource(R.string.add_forward), color = OrbitMidnight.Foreground, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            PortForwardType.LOCAL to R.string.forward_type_local,
+                            PortForwardType.DYNAMIC to R.string.forward_type_dynamic,
+                            PortForwardType.REMOTE to R.string.forward_type_remote,
+                        ).forEach { (ft, labelRes) ->
+                            val sel = forwardType == ft
+                            Surface(
+                                onClick = {
+                                    forwardType = ft
+                                    if (ft == PortForwardType.DYNAMIC && localPortText == "15432") {
+                                        localPortText = "1080"
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (sel) OrbitMidnight.Primary.copy(alpha = 0.18f) else OrbitMidnight.Control,
+                                border = BorderStroke(1.dp, if (sel) OrbitMidnight.Primary else OrbitMidnight.Border),
+                            ) {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    color = if (sel) OrbitMidnight.Primary else OrbitMidnight.Muted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
                     Text(stringResource(R.string.label_via_host), color = OrbitMidnight.Muted, fontSize = 11.sp)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -745,7 +860,15 @@ fun VaultScreen(
                         OutlinedTextField(
                             value = bindHost,
                             onValueChange = { bindHost = it },
-                            label = { Text(stringResource(R.string.label_bind_host), fontSize = 11.sp) },
+                            label = {
+                                Text(
+                                    stringResource(
+                                        if (forwardType == PortForwardType.REMOTE) R.string.label_remote_bind_host
+                                        else R.string.label_bind_host,
+                                    ),
+                                    fontSize = 11.sp,
+                                )
+                            },
                             singleLine = true,
                             colors = colors,
                             modifier = Modifier.weight(1.4f),
@@ -753,31 +876,41 @@ fun VaultScreen(
                         OutlinedTextField(
                             value = localPortText,
                             onValueChange = { localPortText = it.filter(Char::isDigit).take(5) },
-                            label = { Text(stringResource(R.string.label_local_port), fontSize = 11.sp) },
+                            label = {
+                                Text(
+                                    stringResource(
+                                        if (forwardType == PortForwardType.REMOTE) R.string.label_remote_listen_port
+                                        else R.string.label_local_port,
+                                    ),
+                                    fontSize = 11.sp,
+                                )
+                            },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             colors = colors,
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = remoteHost,
-                            onValueChange = { remoteHost = it },
-                            label = { Text(stringResource(R.string.label_remote_host), fontSize = 11.sp) },
-                            singleLine = true,
-                            colors = colors,
-                            modifier = Modifier.weight(1.4f),
-                        )
-                        OutlinedTextField(
-                            value = remotePortText,
-                            onValueChange = { remotePortText = it.filter(Char::isDigit).take(5) },
-                            label = { Text(stringResource(R.string.label_remote_port), fontSize = 11.sp) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = colors,
-                            modifier = Modifier.weight(1f),
-                        )
+                    if (forwardType != PortForwardType.DYNAMIC) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = remoteHost,
+                                onValueChange = { remoteHost = it },
+                                label = { Text(stringResource(R.string.label_remote_host), fontSize = 11.sp) },
+                                singleLine = true,
+                                colors = colors,
+                                modifier = Modifier.weight(1.4f),
+                            )
+                            OutlinedTextField(
+                                value = remotePortText,
+                                onValueChange = { remotePortText = it.filter(Char::isDigit).take(5) },
+                                label = { Text(stringResource(R.string.label_remote_port), fontSize = 11.sp) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                colors = colors,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             },
@@ -785,7 +918,7 @@ fun VaultScreen(
                 Button(
                     enabled = valid,
                     onClick = {
-                        onAddForward(name, selectedHostId, bindHost, lPort, remoteHost, rPort)
+                        onAddForward(forwardType, name, selectedHostId, bindHost, lPort, remoteHost, rPort)
                         showAddForwardDialog = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = OrbitMidnight.Primary, contentColor = OrbitMidnight.OnPrimary),

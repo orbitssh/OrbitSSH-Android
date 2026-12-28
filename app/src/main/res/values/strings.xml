@@ -112,26 +112,34 @@
 
     <string name="vault_keychain">Keychain</string>
     <string name="vault_snippets">Snippets</string>
-    <string name="vault_forwarding">Local Forwards</string>
-    <string name="generate_ed25519">Generate Ed25519 Key</string>
+    <string name="vault_forwarding">Port Forwards</string>
+    <string name="generate_ed25519">Generate SSH Key</string>
+    <string name="generate_key_title">Generate SSH Keypair</string>
+    <string name="label_key_algorithm">Algorithm</string>
     <string name="import_key">Import Private Key</string>
     <string name="import_key_pem">OpenSSH Private Key PEM</string>
     <string name="add_password">Save Password</string>
     <string name="add_snippet">New Snippet</string>
     <string name="label_command">Shell Command</string>
     <string name="label_category">Category</string>
-    <string name="add_forward">New Local Forward (-L)</string>
-    <string name="label_bind_host">Local Bind IP</string>
-    <string name="label_local_port">Local Port (≥1024)</string>
+    <string name="add_forward">New Port Forward (-L / -D / -R)</string>
+    <string name="forward_type_local">Local (-L)</string>
+    <string name="forward_type_dynamic">SOCKS5 (-D)</string>
+    <string name="forward_type_remote">Remote (-R)</string>
+    <string name="label_bind_host">Listen Bind IP</string>
+    <string name="label_local_port">Listen Port</string>
+    <string name="label_remote_bind_host">Remote Listen IP</string>
+    <string name="label_remote_listen_port">Remote Listen Port</string>
     <string name="label_remote_host">Target Host</string>
     <string name="label_remote_port">Target Port</string>
     <string name="label_via_host">Tunnel via SSH Host</string>
     <string name="forward_need_host">Add an SSH host first before creating a port forward rule.</string>
-    <string name="forward_need_session">Connect to %1$s first before starting this local port forward.</string>
-    <string name="forward_started">Local forward listening on 127.0.0.1:%1$d</string>
+    <string name="forward_need_session">Connect to %1$s first before starting this port forward.</string>
+    <string name="forward_started">Tunnel active on port %1$d</string>
     <string name="copy_pubkey">Copy Pubkey</string>
     <string name="pubkey_copied">Public key copied</string>
-    <string name="key_generated">Generated &amp; encrypted new Ed25519 key</string>
+    <string name="key_generated">Generated &amp; encrypted new SSH key</string>
+    <string name="key_generated_alg_fmt">Generated &amp; encrypted %1$s key</string>
     <string name="key_imported">Private key imported &amp; encrypted</string>
     <string name="password_saved">Password encrypted &amp; saved</string>
     <string name="run">Run</string>
@@ -219,4 +227,51 @@
     <string name="lock_error">Incorrect password. Try again.</string>
 
     <string name="brand_desc">OrbitSSH logo</string>
+
+    <string name="import_ssh_config_btn">SSH Config</string>
+    <string name="import_ssh_config_title">Import OpenSSH Config</string>
+    <string name="import_ssh_config_desc">Pick a local ~/.ssh/config file or paste OpenSSH Host / ProxyJump blocks below.</string>
+    <string name="import_ssh_config_pick_file">Pick Config File</string>
+    <string name="import_ssh_config_hint">Host bastion\n  HostName 203.0.113.10\n  User ops</string>
+    <string name="import_ssh_config_submit">Import Hosts</string>
+    <string name="import_ssh_config_done_fmt">Imported %1$d host(s) from SSH config</string>
+    <string name="import_ssh_config_empty">No concrete Host blocks found in SSH config</string>
+
+    <string name="label_keepalive_secs">Keepalive (s, 0=Off)</string>
+    <string name="label_host_totp">TOTP Secret or otpauth:// URI (optional)</string>
+    <string name="host_totp_configured">TOTP secret stored in Android Keystore</string>
+    <string name="host_totp_clear">Clear TOTP</string>
+    <string name="host_totp_invalid">Invalid TOTP Base32 secret or otpauth://totp URI</string>
+    <string name="host_totp_copy_btn">OTP</string>
+    <string name="host_totp_copied_fmt">Copied TOTP %1$s (%2$ds left)</string>
+    <string name="auth_interactive_mfa_mode">Keyboard-Interactive / PAM MFA (no upfront password)</string>
+    <string name="ki_dialog_default_title">SSH Verification Challenge</string>
+    <string name="ki_submit_btn">Submit</string>
+
+    <string name="session_disconnected_fmt">Disconnected (%1$s)</string>
+    <string name="session_reconnect_btn">Reconnect</string>
+    <string name="session_reconnecting">Reconnecting…</string>
+    <string name="session_reconnected_toast">Session reconnected in place</string>
+    <string name="session_stats_btn">Stats</string>
+    <string name="stats_dialog_title">Server Metrics · %1$s</string>
+    <string name="stats_kernel_label">Kernel</string>
+    <string name="stats_uptime_label">Uptime</string>
+    <string name="stats_load_label">CPU Load Avg</string>
+    <string name="stats_memory_fmt">Memory: %1$d / %2$d MB</string>
+    <string name="stats_disk_fmt">Root Disk (/): %1$.1f / %2$.1f GB</string>
+
+    <string name="cloud_history_btn">Version History</string>
+    <string name="cloud_history_title">Cloud Vault History</string>
+    <string name="cloud_history_empty">No historical cloud revisions found yet.</string>
+    <string name="cloud_history_item_fmt">v%1$d · %2$s</string>
+    <string name="cloud_history_current_badge">Current</string>
+    <string name="cloud_history_restore_btn">Restore</string>
+    <string name="cloud_history_restored_fmt">Restored vault snapshot (now v%1$d)</string>
+
+    <string name="duress_cloud_title">Duress Cloud Vault Protection</string>
+    <string name="duress_cloud_none">Local Only</string>
+    <string name="duress_cloud_hide72h">Hide Cloud 72h</string>
+    <string name="duress_cloud_purge">Purge Cloud</string>
+    <string name="duress_cloud_desc">Pre-issues an encrypted ticket activated automatically if the duress password is entered.</string>
+    <string name="duress_cloud_saved">Duress cloud protection updated</string>
 </resources>

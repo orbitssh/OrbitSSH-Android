@@ -1,9 +1,12 @@
 package com.orbitssh.mobile.cloud
 
 import com.orbitssh.core.bridge.OrbitCoreBridge
+import com.orbitssh.core.model.CloudBackupVersionItem
+import com.orbitssh.core.model.DuressCloudAction
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.OrbitTeamSummary
+import com.orbitssh.core.model.PortForwardType
 import com.orbitssh.core.storage.InMemoryVaultStorage
 import com.orbitssh.mobile.ui.CloudErrorMessages
 import com.orbitssh.mobile.ui.OrbitViewModel
@@ -22,6 +25,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import uniffi.orbitssh_core.CloudSyncForward
 import uniffi.orbitssh_core.CloudSyncHost
 import uniffi.orbitssh_core.DecryptedTeamHostSummary
 import uniffi.orbitssh_core.EncryptedPersonalBlob
@@ -91,6 +95,8 @@ class OrbitCloudSyncEngineTest {
                         authPasswordId = null,
                         inlinePasswordUtf8 = null,
                         jumpHostId = null,
+                        keepaliveIntervalSecs = 30u,
+                        totpUri = "otpauth://totp/Desktop?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
                     ),
                 )
             } else {
@@ -103,13 +109,54 @@ class OrbitCloudSyncEngineTest {
                     keys = emptyList(),
                     passwords = emptyList(),
                     snippets = emptyList(),
-                    forwards = emptyList(),
+                    forwards = localSnapshot.forwards + listOf(
+                        CloudSyncForward(
+                            id = "f-socks",
+                            name = "Desktop SOCKS",
+                            forwardType = "dynamic",
+                            hostId = "h-desktop",
+                            bindHost = "127.0.0.1",
+                            localPort = 1080u,
+                            remoteHost = "127.0.0.1",
+                            remotePort = 1080u,
+                        ),
+                    ),
                     pins = emptyList(),
                     hasConvergentV2 = remoteSchemaVersion == 2,
                 ),
                 outgoingPayloadJson = "{\"hostsCount\":${combined.size}}",
                 outputSchemaVersion = remoteSchemaVersion?.toUInt(),
                 needsUpload = true,
+            )
+        }
+
+        override suspend fun parseSyncPayload(payloadJson: String): ParsedCloudVault {
+            return ParsedCloudVault(
+                hosts = listOf(
+                    CloudSyncHost(
+                        id = "h-restored-v1",
+                        name = "Restored Snapshot Host",
+                        hostname = "10.99.0.1",
+                        port = 22u,
+                        username = "admin",
+                        groupRaw = "prod",
+                        tags = listOf("restored"),
+                        favorite = true,
+                        lastConnectedAt = null,
+                        authKeyId = null,
+                        authPasswordId = null,
+                        inlinePasswordUtf8 = null,
+                        jumpHostId = null,
+                        keepaliveIntervalSecs = 20u,
+                        totpUri = null,
+                    ),
+                ),
+                keys = emptyList(),
+                passwords = emptyList(),
+                snippets = emptyList(),
+                forwards = emptyList(),
+                pins = emptyList(),
+                hasConvergentV2 = true,
             )
         }
 
@@ -254,6 +301,63 @@ class OrbitCloudSyncEngineTest {
         override suspend fun fetchTeamVault(token: String, teamId: String): OrbitTeamVaultSnapshot {
             return OrbitTeamVaultSnapshot(1L, 1700000000000L, "cipher-b64")
         }
+
+        var activatedTicket: String? = null
+        private val issuedTicket = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ABCDE" // 43 chars
+
+        override suspend fun listBackupVersions(token: String): List<CloudBackupVersionItem> {
+            return listOf(
+                CloudBackupVersionItem(
+                    revision = "99999999-8888-7777-6666-555555555555",
+                    version = 4,
+                    sizeBytes = 2048L,
+                    current = true,
+                    updatedBy = "Android 12345678",
+                    updatedAtEpochMs = 1700000005000L,
+                ),
+                CloudBackupVersionItem(
+                    revision = "11111111-2222-3333-4444-666666666666",
+                    version = 1,
+                    sizeBytes = 1024L,
+                    current = false,
+                    updatedBy = "Mac deadbeef",
+                    updatedAtEpochMs = 1700000001000L,
+                ),
+            )
+        }
+
+        override suspend fun downloadBackupVersion(token: String, revision: String): OrbitSyncedFile {
+            return OrbitSyncedFile(
+                meta = OrbitSyncedFileMeta(
+                    version = 1,
+                    updatedAt = 1700000001000L,
+                    deviceId = "mac-1",
+                    deviceName = "OrbitSSH (Mac)",
+                    appVersion = "1.0.0",
+                    ivB64 = "iv-v1",
+                    saltB64 = "salt-v1",
+                    algorithm = "AES-256-GCM",
+                    kdf = "PBKDF2",
+                    kdfIterations = 600_000,
+                    syncSchemaVersion = 2,
+                ),
+                payloadB64 = "{\"snapshot\":\"v1\"}",
+            )
+        }
+
+        override suspend fun prepareDuressProtection(
+            token: String,
+            protectionDeviceId48Hex: String,
+            action: DuressCloudAction,
+        ): String? {
+            assertEquals(48, protectionDeviceId48Hex.length)
+            return if (action == DuressCloudAction.NONE) null else issuedTicket
+        }
+
+        override suspend fun activateDuressProtection(ticket: String): Boolean {
+            activatedTicket = ticket
+            return ticket == issuedTicket
+        }
     }
 
     private val errors = CloudErrorMessages(
@@ -346,17 +450,44 @@ class OrbitCloudSyncEngineTest {
         assertEquals(2, vm.state.value.hosts.size)
         val importedDesktop = vm.state.value.hosts.first { it.id == "h-desktop" }
         assertEquals("AWS/Tokyo", importedDesktop.effectiveGroupRaw)
+        assertEquals(30, importedDesktop.keepaliveIntervalSecs)
+        assertTrue(importedDesktop.hasTotp)
+        assertEquals(PortForwardType.DYNAMIC, vm.state.value.forwards.single().type)
         assertEquals(4, vm.state.value.cloudAccount?.lastSyncedVersion)
         assertTrue(vm.state.value.hasSavedCloudMasterPassword)
 
-        // 4. Load Team shared hosts & verify duress unlock wipes unlocked team state immediately
+        // 4. Load cloud version history and restore historical revision v1
+        vm.loadCloudVersionHistory(errors)
+        advanceUntilIdle()
+        assertEquals(2, vm.state.value.cloudHistoryVersions.size)
+
+        vm.restoreCloudVersion(
+            revision = "11111111-2222-3333-4444-666666666666",
+            masterPasswordInput = null,
+            restoredFmt = { v -> "RESTORED:v$v" },
+            errors = errors,
+        )
+        advanceUntilIdle()
+        assertEquals("RESTORED:v5", vm.state.value.bannerMessage)
+        assertEquals(listOf("h-restored-v1"), vm.state.value.hosts.map { it.id })
+
+        // 5. Pre-issue Duress Cloud Protection ticket & verify entering duress workspace activates it
+        vm.configureDuressCloudProtection(DuressCloudAction.HIDE_72H, "DURESS_PROTECTED", errors)
+        advanceUntilIdle()
+        assertEquals(DuressCloudAction.HIDE_72H, vm.state.value.duressCloudAction)
+        assertTrue(vm.state.value.hasDuressCloudTicket)
+
+        // 6. Load Team shared hosts & verify duress unlock wipes unlocked team state AND fires protection ticket
         vm.unlockOrbitTeams("Account#Pass", { t, h -> "TEAMS:$t:$h" }, "EMPTY", errors)
         advanceUntilIdle()
         assertEquals(1, vm.state.value.teamSharedHosts.size)
         assertEquals("Shared Bastion", vm.state.value.visibleTeamHosts.single().name)
 
         vm.enterDuressWorkspace()
+        advanceUntilIdle()
         assertTrue("Duress workspace must hide all team shared hosts", vm.state.value.visibleTeamHosts.isEmpty())
+        assertEquals("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ABCDE", transport.activatedTicket)
+        assertNull("Consumed duress ticket must be wiped after 204 activation", store.readDuressCloudTicketUtf8())
     }
 
     @Test

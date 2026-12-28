@@ -4,6 +4,7 @@ pub mod host_key;
 pub mod keygen;
 pub mod sftp;
 pub mod ssh;
+pub mod totp;
 
 pub use cloud_crypto::{
     compute_orbit_master_key_verification, create_orbit_team_identity,
@@ -21,15 +22,20 @@ pub use host_key::{
     format_sha256_fingerprint, HostKeyDecision, HostKeyInfo, HostKeyVerifierCallback,
 };
 pub use keygen::{
-    generate_ed25519_key, inspect_private_key, GeneratedSshKey, ImportedSshKeyInfo,
+    generate_ed25519_key, generate_ssh_key, inspect_private_key, GeneratedSshKey,
+    ImportedSshKeyInfo, SshKeyGenAlgorithm,
 };
 pub use sftp::{
     is_safe_filename, validate_remote_path, OrbitSftpDownload, OrbitSftpSession, OrbitSftpUpload,
     SftpEntryInfo,
 };
 pub use ssh::{
-    OrbitPortForward, OrbitSshClient, OrbitSshSession, SshAuthMethod, SshConnectConfig,
-    TerminalOutputListener,
+    KeyboardInteractiveCallback, KeyboardInteractivePrompt, OrbitPortForward, OrbitSshClient,
+    OrbitSshSession, RemoteServerStats, SshAuthMethod, SshConnectConfig, TerminalOutputListener,
+};
+pub use totp::{
+    generate_host_totp_code, normalize_host_totp_uri, parse_openssh_config, ParsedSshConfigHost,
+    TotpCodeResult,
 };
 
 uniffi::setup_scaffolding!();

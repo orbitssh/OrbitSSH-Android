@@ -16,13 +16,35 @@ object HostPolicy {
     }
 
     fun isValidLocalForward(bindHost: String, localPort: Int, remoteHost: String, remotePort: Int): Boolean {
+        return isValidForward(PortForwardType.LOCAL, bindHost, localPort, remoteHost, remotePort)
+    }
+
+    fun isValidForward(
+        type: PortForwardType,
+        bindHost: String,
+        localPort: Int,
+        remoteHost: String,
+        remotePort: Int,
+    ): Boolean {
         val cleanBind = bindHost.trim()
-        val cleanRemote = remoteHost.trim()
-        if (cleanBind.isEmpty() || cleanRemote.isEmpty()) return false
-        if (localPort !in 1024..65535 || remotePort !in 1..65535) return false
-        if (cleanBind.any { it.isWhitespace() || it.isISOControl() }) return false
-        if (cleanRemote.any { it.isWhitespace() || it.isISOControl() }) return false
-        return true
+        if (cleanBind.isEmpty() || cleanBind.any { it.isWhitespace() || it.isISOControl() }) return false
+        return when (type) {
+            PortForwardType.DYNAMIC -> localPort in 1024..65535
+            PortForwardType.LOCAL -> {
+                val cleanRemote = remoteHost.trim()
+                cleanRemote.isNotEmpty() &&
+                    !cleanRemote.any { it.isWhitespace() || it.isISOControl() } &&
+                    localPort in 1024..65535 &&
+                    remotePort in 1..65535
+            }
+            PortForwardType.REMOTE -> {
+                val cleanTarget = remoteHost.trim()
+                cleanTarget.isNotEmpty() &&
+                    !cleanTarget.any { it.isWhitespace() || it.isISOControl() } &&
+                    localPort in 1..65535 &&
+                    remotePort in 1..65535
+            }
+        }
     }
 
     fun filterHosts(
