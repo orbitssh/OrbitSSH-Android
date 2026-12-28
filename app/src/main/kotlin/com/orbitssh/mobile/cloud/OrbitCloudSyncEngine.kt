@@ -19,6 +19,8 @@ import com.orbitssh.core.storage.NewSyncedKeyRecord
 import com.orbitssh.core.storage.NewSyncedPasswordRecord
 import com.orbitssh.core.storage.VaultStorage
 import com.orbitssh.mobile.ui.OrbitViewModel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import uniffi.orbitssh_core.CloudSyncForward
@@ -67,6 +69,9 @@ class OrbitCloudSyncEngine(
     private val transport: OrbitCloudTransport = HttpsOrbitCloudTransport(),
     private val appVersion: String = "0.2.0",
     private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+    private val approveLogin: suspend (CloudLoginChallenge) -> Unit = {
+        throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Interactive verification required")
+    },
 ) {
     private val syncMutex = Mutex()
     private val cachedTeamEnvelopes = ConcurrentHashMap<String, CachedEncryptedTeamBundle>()
@@ -80,25 +85,32 @@ class OrbitCloudSyncEngine(
         ) : SignInResult
     }
 
+    private suspend fun checkedLogin(email: String, authKey: String, deviceName: String) = withLoginVerification(
+        initial = { transport.login(email, authKey, deviceName) },
+        verify = approveLogin,
+        resume = { transport.loginWithVerification(email, authKey, deviceName, it) },
+    )
+
     suspend fun signIn(emailInput: String, passwordChars: CharArray): SignInResult {
         val normEmail = emailInput.trim().lowercase()
         val pwBytes = OrbitViewModel.charsToUtf8Bytes(passwordChars)
-        try {
-            val authKeyB64 = coreBridge.deriveAuthKey(normEmail, pwBytes)
-            val deviceId = storage.getOrCreateDeviceId()
-            val deviceName = "OrbitSSH · Android (${deviceId.take(8)})"
-            return when (val outcome = transport.login(normEmail, authKeyB64, deviceName)) {
-                is OrbitLoginOutcome.MfaChallenge -> SignInResult.MfaRequired(
-                    email = normEmail,
-                    challenge = outcome.challenge,
-                    methods = outcome.methods,
-                )
-                is OrbitLoginOutcome.Authenticated -> {
-                    SignInResult.SignedIn(persistAuthenticatedSession(outcome, deviceId))
-                }
-            }
-        } finally {
+        // The browser round trip may take minutes. Drop raw password buffers as soon as
+        // the account authentication key has been derived.
+        val authKeyB64 = try { coreBridge.deriveAuthKey(normEmail, pwBytes) } finally {
             pwBytes.fill(0)
+            passwordChars.fill('\u0000')
+        }
+        val deviceId = storage.getOrCreateDeviceId()
+        val deviceName = "OrbitSSH · Android (${deviceId.take(8)})"
+        return when (val outcome = checkedLogin(normEmail, authKeyB64, deviceName)) {
+            is OrbitLoginOutcome.MfaChallenge -> SignInResult.MfaRequired(
+                email = normEmail,
+                challenge = outcome.challenge,
+                methods = outcome.methods,
+            )
+            is OrbitLoginOutcome.Authenticated -> {
+                SignInResult.SignedIn(persistAuthenticatedSession(outcome, deviceId))
+            }
         }
     }
 
@@ -532,7 +544,7 @@ class OrbitCloudSyncEngine(
             } else {
                 // Verify account password against /api/auth/login before minting initial irreversible X25519 identity
                 val authKey = coreBridge.deriveAuthKey(account.email, pwBytes)
-                when (val check = transport.login(account.email, authKey, "OrbitSSH Team identity")) {
+                when (val check = checkedLogin(account.email, authKey, "OrbitSSH Team identity")) {
                     is OrbitLoginOutcome.Authenticated -> transport.logout(check.token)
                     is OrbitLoginOutcome.MfaChallenge -> Unit
                 }
@@ -644,7 +656,7 @@ class OrbitCloudSyncEngine(
         auth: OrbitLoginOutcome.Authenticated,
         deviceId: String,
     ): OrbitCloudAccountState {
-        val me = runCatching { transport.fetchMe(auth.token) }.getOrNull()
+        val me = optionalLoginProfile { transport.fetchMe(auth.token) }
         val account = OrbitCloudAccountState(
             userId = me?.userId ?: auth.userId,
             email = me?.email ?: auth.email,
@@ -653,6 +665,7 @@ class OrbitCloudSyncEngine(
         )
         val tokenBytes = auth.token.toByteArray(StandardCharsets.UTF_8)
         try {
+            currentCoroutineContext().ensureActive()
             storage.saveCloudSession(account, tokenBytes)
         } finally {
             tokenBytes.fill(0)

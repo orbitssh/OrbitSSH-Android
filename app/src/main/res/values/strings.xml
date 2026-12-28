@@ -274,4 +274,14 @@
     <string name="duress_cloud_purge">Purge Cloud</string>
     <string name="duress_cloud_desc">Pre-issues an encrypted ticket activated automatically if the duress password is entered.</string>
     <string name="duress_cloud_saved">Duress cloud protection updated</string>
+    <string name="cloud_captcha_title">Verify your sign-in</string>
+    <string name="cloud_captcha_intro">Open the browser to complete the security check. Then return here and tap Continue sign-in.</string>
+    <string name="cloud_captcha_no_browser">No browser could open the verification page. Check your default browser and try again.</string>
+    <string name="cloud_captcha_pending">The verification is not complete yet. Finish it in the browser, then try again.</string>
+    <string name="cloud_captcha_poll_error">The status could not be checked. Check your connection and try again.</string>
+    <string name="cloud_captcha_reopen">Reopen verification page</string>
+    <string name="cloud_captcha_open">Open browser</string>
+    <string name="cloud_captcha_checking">Checking…</string>
+    <string name="cloud_captcha_continue">Continue sign-in</string>
+    <string name="cloud_captcha_expired">Verification is unavailable or expired. Start sign-in again.</string>
 </resources>

@@ -274,4 +274,14 @@
     <string name="duress_cloud_purge">销毁云端备份</string>
     <string name="duress_cloud_desc">预先签发硬件加密保护凭据；输入胁迫密码时无需登录令牌即可自动触发云端保护。</string>
     <string name="duress_cloud_saved">胁迫云端保护策略已更新</string>
+    <string name="cloud_captcha_title">验证本次登录</string>
+    <string name="cloud_captcha_intro">请在浏览器中完成人机验证，然后返回这里点“继续登录”。</string>
+    <string name="cloud_captcha_no_browser">无法打开验证页面，请检查默认浏览器后重试。</string>
+    <string name="cloud_captcha_pending">验证尚未完成。请先在浏览器中完成验证。</string>
+    <string name="cloud_captcha_poll_error">暂时无法查询验证状态，请检查网络后重试。</string>
+    <string name="cloud_captcha_reopen">重新打开验证页面</string>
+    <string name="cloud_captcha_open">打开浏览器</string>
+    <string name="cloud_captcha_checking">正在查询…</string>
+    <string name="cloud_captcha_continue">继续登录</string>
+    <string name="cloud_captcha_expired">验证已失效或不可用，请重新登录。</string>
 </resources>

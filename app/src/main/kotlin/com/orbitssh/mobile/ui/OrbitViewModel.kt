@@ -36,7 +36,9 @@ import com.orbitssh.core.storage.SqliteVaultStorage
 import com.orbitssh.core.storage.UnlockMatch
 import com.orbitssh.core.storage.VaultStorage
 import com.orbitssh.mobile.BuildConfig
+import com.orbitssh.mobile.cloud.CloudBrowserInteraction
 import com.orbitssh.mobile.cloud.HttpsOrbitCloudTransport
+import com.orbitssh.mobile.cloud.VerificationStage
 import com.orbitssh.mobile.cloud.OrbitCloudErrorCode
 import com.orbitssh.mobile.cloud.OrbitCloudException
 import com.orbitssh.mobile.cloud.OrbitCloudSyncEngine
@@ -44,7 +46,10 @@ import com.orbitssh.mobile.cloud.OrbitCloudTransport
 import com.orbitssh.service.session.AndroidSessionRepository
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,6 +122,7 @@ data class CloudErrorMessages(
     val badMasterPassword: String,
     val conflict: String,
     val rateLimited: String,
+    val verificationUnavailable: String = invalidCredentials,
 )
 
 data class OrbitUiState(
@@ -195,15 +201,28 @@ class OrbitViewModel(
     ioDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : ViewModel() {
 
+    private val _state = MutableStateFlow(OrbitUiState())
+    val state: StateFlow<OrbitUiState> = _state.asStateFlow()
+
+    private val loginInteraction = CloudBrowserInteraction()
+    val cloudBrowserPrompt = loginInteraction.prompt
+    private var cloudLoginJob: Job? = null
+    fun cloudBrowserOpened() = loginInteraction.browserOpened()
+    fun continueCloudVerification() {
+        if (!_state.value.workspaceLocked && !_state.value.alternateWorkspaceActive) loginInteraction.check()
+    }
+    fun cancelCloudVerification() { cloudLoginJob?.cancel() }
+
     private val cloudEngine = OrbitCloudSyncEngine(
         storage = storage,
         coreBridge = coreBridge,
         transport = cloudTransport,
         appVersion = BuildConfig.VERSION_NAME,
+        approveLogin = { challenge ->
+            if (_state.value.workspaceLocked || _state.value.alternateWorkspaceActive) throw CancellationException()
+            loginInteraction.awaitApproval(challenge) { cloudTransport.pollLoginVerification(challenge) }
+        },
     )
-
-    private val _state = MutableStateFlow(OrbitUiState())
-    val state: StateFlow<OrbitUiState> = _state.asStateFlow()
 
     val sessions: StateFlow<List<LiveSshSession>> = sessionRepo.sessions
     val activeForwards: StateFlow<Map<String, Int>> = sessionRepo.activeForwards
@@ -251,6 +270,7 @@ class OrbitViewModel(
     fun unbindSessions() = sessionRepo.unbind()
 
     fun onAppBackgrounded() {
+        if (cloudBrowserPrompt.value?.stage == VerificationStage.CHECKING) cancelCloudVerification()
         backgroundedAtElapsedMs = clockElapsedMs()
     }
 
@@ -266,7 +286,10 @@ class OrbitViewModel(
         }
     }
 
-    fun selectTab(tab: MainTab) = _state.update { it.copy(currentTab = tab) }
+    fun selectTab(tab: MainTab) {
+        if (tab != MainTab.SETTINGS && _state.value.currentTab == MainTab.SETTINGS) cancelCloudVerification()
+        _state.update { it.copy(currentTab = tab) }
+    }
     fun setHostFilter(filter: HostFilter) = _state.update { it.copy(hostFilter = filter) }
     fun setHostGroup(group: HostGroup) = _state.update { it.copy(hostGroup = group) }
     fun setHostQuery(query: String) = _state.update { it.copy(hostQuery = query) }
@@ -866,10 +889,10 @@ class OrbitViewModel(
         signedInToast: String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (_state.value.cloudBusy || _state.value.workspaceLocked || _state.value.alternateWorkspaceActive) return
         val pwChars = accountPassword.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        cloudLoginJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 when (val res = cloudEngine.signIn(email, pwChars)) {
                     is OrbitCloudSyncEngine.SignInResult.MfaRequired -> {
@@ -895,6 +918,9 @@ class OrbitViewModel(
                         }
                     }
                 }
+            } catch (cancel: CancellationException) {
+                _state.update { it.copy(cloudBusy = false) }
+                throw cancel
             } catch (err: Throwable) {
                 _state.update {
                     it.copy(
@@ -915,9 +941,9 @@ class OrbitViewModel(
         errors: CloudErrorMessages,
     ) {
         val mfa = _state.value.cloudMfaChallenge ?: return
-        if (_state.value.cloudBusy) return
+        if (_state.value.cloudBusy || _state.value.workspaceLocked || _state.value.alternateWorkspaceActive) return
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        cloudLoginJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val account = cloudEngine.verifyMfa(
                     challenge = mfa.challenge,
@@ -932,6 +958,9 @@ class OrbitViewModel(
                         bannerMessage = signedInToast,
                     )
                 }
+            } catch (cancel: CancellationException) {
+                _state.update { it.copy(cloudBusy = false) }
+                throw cancel
             } catch (err: Throwable) {
                 _state.update {
                     it.copy(
@@ -1012,10 +1041,10 @@ class OrbitViewModel(
         emptyTeamsToast: String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (_state.value.cloudBusy || _state.value.workspaceLocked || _state.value.alternateWorkspaceActive) return
         val pwChars = accountPasswordInput.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
-        viewModelScope.launch {
+        cloudLoginJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val summary = cloudEngine.unlockAndLoadTeams(pwChars)
                 val toast = if (summary.teams.isEmpty()) {
@@ -1031,6 +1060,9 @@ class OrbitViewModel(
                         bannerMessage = toast,
                     )
                 }
+            } catch (cancel: CancellationException) {
+                _state.update { it.copy(cloudBusy = false) }
+                throw cancel
             } catch (err: Throwable) {
                 _state.update {
                     it.copy(
@@ -1140,6 +1172,7 @@ class OrbitViewModel(
             OrbitCloudErrorCode.DECRYPT_FAILED -> msgs.badMasterPassword
             OrbitCloudErrorCode.CONFLICT_PRECONDITION -> msgs.conflict
             OrbitCloudErrorCode.RATE_LIMITED -> msgs.rateLimited
+            OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE -> msgs.verificationUnavailable
             OrbitCloudErrorCode.NETWORK_OR_SERVER -> oce.message
         }
     }
@@ -1512,9 +1545,11 @@ class OrbitViewModel(
             if (missingPasswordMessage != null) postBanner(missingPasswordMessage)
             return
         }
+        cancelCloudVerification()
         cloudEngine.clearUnlockedTeams()
         _state.update {
             it.copy(
+                cloudMfaChallenge = null,
                 workspaceLocked = true,
                 pendingConnect = null,
                 pendingTeamConnect = null,
@@ -1549,12 +1584,14 @@ class OrbitViewModel(
     }
 
     fun enterDuressWorkspace() {
+        cancelCloudVerification()
         sessionRepo.disconnectAll()
         cloudEngine.clearUnlockedTeams()
         _state.update {
             it.copy(
                 workspaceLocked = false,
                 alternateWorkspaceActive = true,
+                cloudMfaChallenge = null,
                 activeSessionId = null,
                 activeSessionSftpMode = false,
                 reconnectingSessionId = null,

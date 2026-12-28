@@ -59,6 +59,7 @@ import com.orbitssh.mobile.security.BiometricUnlockHelper
 import com.orbitssh.mobile.ui.CloudErrorMessages
 import com.orbitssh.mobile.ui.MainTab
 import com.orbitssh.mobile.ui.OrbitViewModel
+import com.orbitssh.mobile.ui.screens.CloudVerificationDialog
 import com.orbitssh.mobile.ui.screens.ConnectAuthDialog
 import com.orbitssh.mobile.ui.screens.HostFormDialog
 import com.orbitssh.mobile.ui.screens.HostKeyChangedDialog
@@ -170,6 +171,7 @@ private fun OrbitAndroidApp(
         badMasterPassword = stringResource(R.string.cloud_err_master_pwd),
         conflict = stringResource(R.string.cloud_err_conflict),
         rateLimited = stringResource(R.string.cloud_err_rate_limit),
+        verificationUnavailable = stringResource(R.string.cloud_captcha_expired),
     )
 
     val ensureNotifPerm: () -> Unit = {
@@ -227,6 +229,13 @@ private fun OrbitAndroidApp(
             )
         }
         return
+    }
+
+    val browserVerification by viewModel.cloudBrowserPrompt.collectAsState()
+    if (!state.alternateWorkspaceActive) {
+        browserVerification?.let { prompt ->
+            CloudVerificationDialog(prompt, viewModel::cloudBrowserOpened, viewModel::continueCloudVerification, viewModel::cancelCloudVerification)
+        }
     }
 
     val connectedHostIds = remember(sessions) { sessions.map { it.host.id }.toSet() }

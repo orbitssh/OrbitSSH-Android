@@ -3,6 +3,7 @@ package com.orbitssh.mobile.cloud
 import com.orbitssh.core.model.CloudBackupVersionItem
 import com.orbitssh.core.model.DuressCloudAction
 import com.orbitssh.core.model.OrbitTeamSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -15,6 +16,7 @@ import javax.net.ssl.HttpsURLConnection
 enum class OrbitCloudErrorCode {
     INVALID_CREDENTIALS,
     MFA_INVALID,
+    VERIFICATION_UNAVAILABLE,
     SESSION_EXPIRED,
     SYNC_NOT_ENABLED,
     CONFLICT_PRECONDITION,
@@ -150,6 +152,10 @@ data class OrbitTeamVaultSnapshot(
 
 interface OrbitCloudTransport {
     suspend fun login(email: String, authKeyB64: String, deviceName: String): OrbitLoginOutcome
+    suspend fun loginWithVerification(email: String, authKeyB64: String, deviceName: String, challenge: CloudLoginChallenge): OrbitLoginOutcome =
+        throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification unavailable")
+    suspend fun pollLoginVerification(challenge: CloudLoginChallenge): Boolean =
+        throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification unavailable")
     suspend fun verifyTotp(challenge: String, code: String): OrbitLoginOutcome.Authenticated
     suspend fun verifyYubiOtp(challenge: String, otp: String): OrbitLoginOutcome.Authenticated
     suspend fun logout(token: String)
@@ -191,21 +197,56 @@ class HttpsOrbitCloudTransport(
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
 ) : OrbitCloudTransport {
 
-    override suspend fun login(email: String, authKeyB64: String, deviceName: String): OrbitLoginOutcome {
-        val body = MiniJson.stringify(
-            linkedMapOf(
-                "email" to email,
-                "authKey" to authKeyB64,
-                "deviceName" to deviceName,
-            ),
+    private var openHttps: (URL) -> HttpsURLConnection = { it.openConnection() as HttpsURLConnection }
+    internal constructor(now: () -> Long, fixtureConnection: (URL) -> HttpsURLConnection) : this(DEFAULT_ORIGIN, now) {
+        openHttps = fixtureConnection
+    }
+
+    override suspend fun login(email: String, authKeyB64: String, deviceName: String): OrbitLoginOutcome =
+        loginRequest(email, authKeyB64, deviceName, null)
+
+    override suspend fun loginWithVerification(email: String, authKeyB64: String, deviceName: String, challenge: CloudLoginChallenge): OrbitLoginOutcome =
+        loginRequest(email, authKeyB64, deviceName, challenge)
+
+    override suspend fun pollLoginVerification(challenge: CloudLoginChallenge): Boolean {
+        if (nowProvider() >= challenge.expiresAt) throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification expired")
+        val resp = executeRawRequest(
+            "/api/auth/login/captcha/poll", "POST", JSON_HEADERS,
+            MiniJson.stringify(challenge.proof()).toByteArray(StandardCharsets.UTF_8),
         )
-        val resp = executeJsonRequest(
-            path = "/api/auth/login",
-            method = "POST",
-            token = null,
-            jsonBody = body,
-            isLogin = true,
+        if (resp.status != 200) {
+            if (resp.status == 429 || resp.status >= 500) mapStatusErrorIfAny(resp.status)
+            throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification unavailable")
+        }
+        return when (MiniJson.parseObject(resp.bodyText)["status"]) {
+            "ready" -> true
+            "pending" -> false
+            else -> throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Invalid verification status")
+        }
+    }
+
+    private suspend fun loginRequest(email: String, authKeyB64: String, deviceName: String, challenge: CloudLoginChallenge?): OrbitLoginOutcome {
+        val fields = linkedMapOf<String, Any?>("email" to email, "authKey" to authKeyB64, "deviceName" to deviceName)
+        if (challenge != null) {
+            if (nowProvider() >= challenge.expiresAt) throw OrbitCloudException(OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification expired")
+            fields["captchaProof"] = challenge.proof()
+        }
+        val resp = executeRawRequest(
+            "/api/auth/login", "POST", JSON_HEADERS, MiniJson.stringify(fields).toByteArray(StandardCharsets.UTF_8),
         )
+        if (resp.status == 403) {
+            val body = runCatching { MiniJson.parseObject(resp.bodyText) }.getOrNull()
+            if (body?.get("code") == "captcha_required") {
+                val details = body["captcha"] as? Map<*, *> ?: throw OrbitCloudException(
+                    OrbitCloudErrorCode.VERIFICATION_UNAVAILABLE, "Verification unavailable",
+                )
+                throw LoginVerificationRequired(CloudLoginChallenge.parse(details, origin, nowProvider()))
+            }
+        }
+        if (resp.status != 200) {
+            mapStatusErrorIfAny(resp.status, isLogin = true)
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Unexpected sign-in response")
+        }
         val map = MiniJson.parseObject(resp.bodyText)
         if (map["totpRequired"] == true) {
             val challenge = (map["challenge"] as? String)?.takeIf { it.isNotBlank() }
@@ -625,7 +666,7 @@ class HttpsOrbitCloudTransport(
         if (url.protocol != "https") {
             throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "HTTPS is strictly required")
         }
-        val conn = (url.openConnection() as HttpsURLConnection).apply {
+        val conn = openHttps(url).apply {
             requestMethod = method
             instanceFollowRedirects = false
             connectTimeout = 15_000
@@ -668,7 +709,9 @@ class HttpsOrbitCloudTransport(
             )
         } catch (oce: OrbitCloudException) {
             throw oce
-        } catch (t: Throwable) {
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (t: Exception) {
             throw OrbitCloudException(
                 OrbitCloudErrorCode.NETWORK_OR_SERVER,
                 t.message ?: "Network error",
@@ -703,7 +746,8 @@ class HttpsOrbitCloudTransport(
     }
 
     companion object {
-        const val DEFAULT_ORIGIN = "https://orbitssh.com"
+        const val DEFAULT_ORIGIN = CloudLoginChallenge.ORIGIN
+        private val JSON_HEADERS = mapOf("Content-Type" to "application/json", "Accept" to "application/json", "Cache-Control" to "no-store")
         private const val BACKUP_PATH = "/api/sync/desktop/v1/vault"
         private const val MAX_BACKUP_BYTES = 12 * 1024 * 1024
         private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
