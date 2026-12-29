@@ -203,6 +203,14 @@ async fn copy_remote_file_verified(
     Ok(copied)
 }
 
+fn is_sftp_op_unsupported(err: &russh_sftp::client::error::Error) -> bool {
+    matches!(
+        err,
+        russh_sftp::client::error::Error::Status(st)
+            if st.status_code == russh_sftp::protocol::StatusCode::OpUnsupported
+    )
+}
+
 async fn finalize_atomic_replacement(
     session: &SftpSession,
     temp_path: String,
@@ -233,6 +241,9 @@ async fn finalize_atomic_replacement(
         Ok(true) => return Ok(()),
         Ok(false) => {
             // Server does not advertise `posix-rename@openssh.com`; handle below.
+        }
+        Err(ref e) if is_sftp_op_unsupported(e) => {
+            // Server advertises or accepts packet but replies SSH_FX_OP_UNSUPPORTED at runtime.
         }
         Err(e) => {
             let _ = session.remove_file(temp_path).await;
@@ -854,6 +865,13 @@ impl OrbitSftpSession {
                 .await
                 .map_err(|e| OrbitCoreError::Sftp {
                     detail: e.to_string(),
+                }),
+            Err(ref e) if is_sftp_op_unsupported(e) => self
+                .session
+                .rename(src, dst)
+                .await
+                .map_err(|err| OrbitCoreError::Sftp {
+                    detail: err.to_string(),
                 }),
             Err(e) => Err(OrbitCoreError::Sftp {
                 detail: e.to_string(),

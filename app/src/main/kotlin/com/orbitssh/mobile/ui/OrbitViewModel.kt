@@ -195,7 +195,8 @@ class OrbitViewModel(
     private val coreBridge: OrbitCoreBridge = OrbitCoreBridge(),
     cloudTransport: OrbitCloudTransport = HttpsOrbitCloudTransport(),
     private val clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
-    ioDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : ViewModel() {
 
     private val cloudEngine = OrbitCloudSyncEngine(
@@ -264,6 +265,38 @@ class OrbitViewModel(
             return
         }
         val snap = storage.loadSnapshot()
+        val shouldStayLocked = if (initialLoad) snap.hasPrimaryLockPassword else _state.value.workspaceLocked
+        if (shouldStayLocked) {
+            _state.update { cur ->
+                cur.copy(
+                    vaultLoaded = true,
+                    workspaceLocked = true,
+                    hosts = emptyList(),
+                    knownHostPins = emptyMap(),
+                    keys = emptyList(),
+                    passwords = emptyList(),
+                    snippets = emptyList(),
+                    forwards = emptyList(),
+                    terminalTheme = snap.preferences.terminalTheme,
+                    terminalFontSizeSp = snap.preferences.terminalFontSizeSp,
+                    biometricEnabled = snap.preferences.biometricEnabled,
+                    autoLockTimeoutSeconds = snap.preferences.autoLockTimeoutSeconds,
+                    sftpShowHiddenFiles = snap.preferences.sftpShowHiddenFiles,
+                    hasPrimaryLockPassword = snap.hasPrimaryLockPassword,
+                    hasDuressPassword = false,
+                    cloudAccount = null,
+                    hasSavedCloudMasterPassword = false,
+                    duressCloudAction = DuressCloudAction.NONE,
+                    hasDuressCloudTicket = false,
+                    cloudHistoryVersions = emptyList(),
+                    cloudHistoryLoading = false,
+                    cloudMfaChallenge = null,
+                    teams = emptyList(),
+                    teamSharedHosts = emptyList(),
+                )
+            }
+            return
+        }
         _state.update { cur ->
             cur.copy(
                 vaultLoaded = true,
@@ -284,7 +317,7 @@ class OrbitViewModel(
                 hasSavedCloudMasterPassword = snap.hasSavedCloudMasterPassword,
                 duressCloudAction = snap.duressCloudAction,
                 hasDuressCloudTicket = snap.hasDuressCloudTicket,
-                workspaceLocked = if (initialLoad) snap.hasPrimaryLockPassword else cur.workspaceLocked,
+                workspaceLocked = false,
             )
         }
     }
@@ -928,7 +961,13 @@ class OrbitViewModel(
         signedInToast: String,
         errors: CloudErrorMessages,
     ) {
-        if (isDuressIsolated() || _state.value.cloudBusy) return
+        if (isDuressIsolated()) {
+            val pwChars = accountPassword.toCharArray()
+            pwChars.fill('\u0000')
+            _state.update { it.copy(bannerMessage = errors.invalidCredentials) }
+            return
+        }
+        if (_state.value.cloudBusy) return
         val pwChars = accountPassword.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
@@ -1613,19 +1652,45 @@ class OrbitViewModel(
             if (missingPasswordMessage != null) postBanner(missingPasswordMessage)
             return
         }
+        _state.value.tofuPrompt?.decision?.complete(HostKeyDecision.REJECT)
+        _state.value.interactivePrompt?.response?.complete(emptyList())
         cloudEngine.clearUnlockedTeams()
+        val suppressBiometric = duressSessionActive || _state.value.alternateWorkspaceActive
         _state.update {
             it.copy(
                 workspaceLocked = true,
+                hosts = emptyList(),
+                knownHostPins = emptyMap(),
+                keys = emptyList(),
+                passwords = emptyList(),
+                snippets = emptyList(),
+                forwards = emptyList(),
+                hasDuressPassword = false,
+                biometricEnabled = if (suppressBiometric) false else it.biometricEnabled,
+                cloudAccount = null,
+                hasSavedCloudMasterPassword = false,
+                duressCloudAction = DuressCloudAction.NONE,
+                hasDuressCloudTicket = false,
+                cloudHistoryVersions = emptyList(),
+                cloudHistoryLoading = false,
+                cloudMfaChallenge = null,
+                teams = emptyList(),
+                teamSharedHosts = emptyList(),
                 pendingConnect = null,
                 pendingTeamConnect = null,
-                teamSharedHosts = emptyList(),
+                tofuPrompt = null,
+                interactivePrompt = null,
+                keyChangedAlert = null,
                 connectError = null,
             )
         }
     }
 
-    fun unlockWithPassword(attempt: String, onInvalid: () -> Unit) {
+    fun unlockWithPassword(
+        attempt: String,
+        onInvalid: () -> Unit,
+        onCooldown: (Int) -> Unit = { _ -> onInvalid() },
+    ) {
         val chars = attempt.toCharArray()
         if (chars.isEmpty()) {
             onInvalid()
@@ -1633,14 +1698,19 @@ class OrbitViewModel(
         }
         viewModelScope.launch {
             val outcome = try {
-                storage.verifyUnlockPassword(chars)
+                storage.verifyUnlockPasswordThrottled(chars, clockEpochMs())
             } finally {
                 chars.fill('\u0000')
             }
             when (outcome) {
-                UnlockMatch.PRIMARY -> unlockWithPrimary()
-                UnlockMatch.DURESS -> enterDuressWorkspace()
-                UnlockMatch.INVALID -> onInvalid()
+                com.orbitssh.core.storage.ThrottledUnlockOutcome.Primary -> unlockWithPrimary()
+                com.orbitssh.core.storage.ThrottledUnlockOutcome.Duress -> enterDuressWorkspace()
+                is com.orbitssh.core.storage.ThrottledUnlockOutcome.Invalid -> {
+                    if (outcome.cooldownSeconds > 0) onCooldown(outcome.cooldownSeconds) else onInvalid()
+                }
+                is com.orbitssh.core.storage.ThrottledUnlockOutcome.LockedOut -> {
+                    onCooldown(outcome.remainingSeconds)
+                }
             }
         }
     }
@@ -1654,10 +1724,8 @@ class OrbitViewModel(
         duressDecoyStorage = InMemoryVaultStorage()
         cloudEngine.setDuressIsolation(false)
         _state.update { it.copy(workspaceLocked = false, alternateWorkspaceActive = false) }
-        if (wasDuress) {
-            viewModelScope.launch {
-                reloadFromStorage()
-            }
+        viewModelScope.launch(ioDispatcher) {
+            reloadFromStorage(initialLoad = false)
         }
     }
 

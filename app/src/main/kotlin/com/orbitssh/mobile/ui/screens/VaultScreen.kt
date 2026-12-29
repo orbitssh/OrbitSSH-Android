@@ -178,13 +178,6 @@ fun VaultScreen(
 
         HorizontalDivider(color = OrbitMidnight.Border)
 
-        if (state.alternateWorkspaceActive) {
-            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(stringResource(R.string.alt_workspace_banner), color = OrbitMidnight.Muted, fontSize = 13.sp)
-            }
-            return
-        }
-
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()

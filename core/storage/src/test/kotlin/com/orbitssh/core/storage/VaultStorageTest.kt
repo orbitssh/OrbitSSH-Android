@@ -133,4 +133,43 @@ class VaultStorageTest {
         val after = store.loadSnapshot()
         assertEquals(setOf("h1", "h2"), after.hosts.map { it.id }.toSet())
     }
+
+    @Test
+    fun throttlesRepeatedInvalidUnlocksClampsClockRollbackAndResetsOnValidUnlock() = runTest {
+        val store = InMemoryVaultStorage()
+        store.setPrimaryLockPassword("Primary#2026".toCharArray())
+        store.setDuressPassword("Duress!9999".toCharArray())
+
+        val t0 = 1_700_000_000_000L
+        repeat(4) { i ->
+            assertEquals(
+                ThrottledUnlockOutcome.Invalid(0),
+                store.verifyUnlockPasswordThrottled("bad-$i".toCharArray(), t0 + i * 100L),
+            )
+        }
+        // 5th failure triggers 5s cooldown
+        assertEquals(
+            ThrottledUnlockOutcome.Invalid(5),
+            store.verifyUnlockPasswordThrottled("bad-5".toCharArray(), t0 + 500L),
+        )
+        // Inside cooldown, even the RIGHT password is held back
+        val lockedOut = store.verifyUnlockPasswordThrottled("Primary#2026".toCharArray(), t0 + 1_000L)
+        assertTrue(lockedOut is ThrottledUnlockOutcome.LockedOut)
+        assertEquals(5, (lockedOut as ThrottledUnlockOutcome.LockedOut).remainingSeconds)
+
+        // Extreme backward clock rollback clamps wait to MAX_COOLDOWN_MS (60s) rather than locking forever
+        val rolledBack = store.verifyUnlockPasswordThrottled("Primary#2026".toCharArray(), t0 - 86_400_000L)
+        assertTrue(rolledBack is ThrottledUnlockOutcome.LockedOut)
+        assertEquals(60, (rolledBack as ThrottledUnlockOutcome.LockedOut).remainingSeconds)
+
+        // Once 60s elapses from clamped timestamp, primary password unlocks and resets counter
+        assertEquals(
+            ThrottledUnlockOutcome.Primary,
+            store.verifyUnlockPasswordThrottled("Primary#2026".toCharArray(), t0 - 86_400_000L + 60_000L),
+        )
+        assertEquals(
+            ThrottledUnlockOutcome.Invalid(0),
+            store.verifyUnlockPasswordThrottled("bad-reset".toCharArray(), t0 - 86_400_000L + 61_000L),
+        )
+    }
 }

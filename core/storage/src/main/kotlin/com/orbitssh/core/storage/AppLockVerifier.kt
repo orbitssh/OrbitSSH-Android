@@ -12,6 +12,13 @@ enum class UnlockMatch {
     INVALID,
 }
 
+sealed interface ThrottledUnlockOutcome {
+    data object Primary : ThrottledUnlockOutcome
+    data object Duress : ThrottledUnlockOutcome
+    data class Invalid(val cooldownSeconds: Int = 0) : ThrottledUnlockOutcome
+    data class LockedOut(val remainingSeconds: Int) : ThrottledUnlockOutcome
+}
+
 /**
  * PBKDF2-HMAC-SHA256 password verifier with constant-time comparison and zeroization.
  * Serialized record layout: `[4-byte big-endian iterations][16-byte salt][32-byte derived key]`.
@@ -19,10 +26,19 @@ enum class UnlockMatch {
 object AppLockVerifier {
     const val DEFAULT_ITERATIONS = 210_000
     const val MIN_PASSWORD_CHARS = 4
+    const val MAX_COOLDOWN_MS = 60_000L
     private const val SALT_BYTES = 16
     private const val HASH_BITS = 256
     private const val RECORD_BYTES = 4 + SALT_BYTES + (HASH_BITS / 8)
     private val random = SecureRandom()
+
+    fun cooldownMsForFailedCount(failedAttempts: Int): Long = when {
+        failedAttempts < 5 -> 0L
+        failedAttempts == 5 -> 5_000L
+        failedAttempts == 6 -> 15_000L
+        failedAttempts == 7 -> 30_000L
+        else -> MAX_COOLDOWN_MS
+    }
 
     fun createVerifierRecord(
         passwordChars: CharArray,

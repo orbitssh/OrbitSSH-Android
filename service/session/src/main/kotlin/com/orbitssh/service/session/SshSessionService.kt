@@ -909,6 +909,8 @@ class SshSessionService : Service() {
             .setContentText(getString(R.string.service_notif_body, count))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentIntent)
             .addAction(0, getString(R.string.service_notif_disconnect_all), disconnectIntent)
             .build()

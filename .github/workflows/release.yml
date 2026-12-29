@@ -113,8 +113,17 @@ jobs:
           chmod 600 "$KS_PATH"
           echo "ORBITSSH_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
 
+      - name: Ensure OpenSSH sftp-server is installed for real interop E2E tests
+        run: |
+          if [ ! -x /usr/lib/openssh/sftp-server ] && [ ! -x /usr/libexec/sftp-server ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-sftp-server
+          fi
+
       - name: Run Rust unit & end-to-end SSH/SFTP/MFA/SOCKS5 integration tests
         working-directory: rust
+        env:
+          ORBITSSH_REQUIRE_OPENSSH_SFTP: "1"
         run: cargo test --locked
 
       - name: Build & test Debug + Production-Signed R8 Release APKs
@@ -127,6 +136,7 @@ jobs:
           test
           lintDebug
           :app:assembleDebug
+          :app:assembleDebugAndroidTest
           :app:assembleRelease
 
       - name: Verify 3-ABI native libraries, 16KB alignment, and production certificate signature

@@ -145,14 +145,14 @@ class OrbitViewModelTest {
 
         // Wrong password must NOT unlock
         var invalidCalled = false
-        vm.unlockWithPassword("random-non-empty") { invalidCalled = true }
+        vm.unlockWithPassword("random-non-empty", onInvalid = { invalidCalled = true })
         advanceUntilIdle()
         assertTrue(invalidCalled)
         assertTrue(vm.state.value.workspaceLocked)
 
         // Duress password must disconnect live sessions and open empty isolated workspace
         vm.setActiveSession("s1")
-        vm.unlockWithPassword("Orbit!Duress") { }
+        vm.unlockWithPassword("Orbit!Duress", onInvalid = {})
         advanceUntilIdle()
         assertFalse(vm.state.value.workspaceLocked)
         assertTrue(vm.state.value.alternateWorkspaceActive)
@@ -162,7 +162,7 @@ class OrbitViewModelTest {
         // Re-lock and unlock with primary password restores primary hosts
         vm.lockWorkspace()
         assertTrue(vm.state.value.workspaceLocked)
-        vm.unlockWithPassword("Orbit#Primary") { }
+        vm.unlockWithPassword("Orbit#Primary", onInvalid = {})
         advanceUntilIdle()
         assertFalse(vm.state.value.workspaceLocked)
         assertFalse(vm.state.value.alternateWorkspaceActive)
@@ -299,7 +299,7 @@ class OrbitViewModelTest {
         assertTrue("61s background must lock primary workspace", vm.state.value.workspaceLocked)
 
         // Unlock into duress workspace and verify tab/SFTP toggles never cancel transfers
-        vm.unlockWithPassword("Orbit!Duress") {}
+        vm.unlockWithPassword("Orbit!Duress", onInvalid = {})
         advanceUntilIdle()
         assertFalse(vm.state.value.workspaceLocked)
         assertTrue(vm.state.value.alternateWorkspaceActive)
@@ -311,10 +311,66 @@ class OrbitViewModelTest {
         vm.selectTab(MainTab.SESSIONS)
         assertEquals("Switching SFTP/Terminal mode or tabs must never cancel transfers", 0, cancelSftpCalls)
 
-        // Backgrounding for 61s inside duress workspace MUST also lock
+        // Backgrounding for 61s inside duress workspace MUST also lock and suppress biometric auto-unlock
         vm.onAppBackgrounded()
         nowMs += 61_000L
         vm.onAppForegrounded()
         assertTrue("61s background must lock duress workspace", vm.state.value.workspaceLocked)
+        assertFalse("Locking inside duress must suppress BiometricPrompt", vm.state.value.biometricEnabled)
+        assertTrue("Locked state must purge hosts from heap", vm.state.value.hosts.isEmpty())
+    }
+
+    @Test
+    fun coldStartAndRuntimeLockPurgeHeapAndDuressSignInReturnsBadCredentialsWithoutNetwork() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        store.upsertHost(HostProfile("h-secret", "Prod DB", "10.0.0.5", 22, "postgres", HostGroup.DATABASE))
+        store.savePreferences(com.orbitssh.core.model.AppPreferences(biometricEnabled = true))
+        store.setPrimaryLockPassword("Orbit#Primary".toCharArray())
+        store.setDuressPassword("Orbit!Duress".toCharArray())
+
+        // Brand-new cold-start ViewModel must lock and NOT load primary vault into UI heap before unlock
+        val vm = OrbitViewModel(
+            storage = store,
+            sessionRepo = NoOpSessionRepository(),
+            coreBridge = FakeCoreBridge(),
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+        assertTrue(vm.state.value.workspaceLocked)
+        assertTrue("Cold-start locked state must keep hosts empty", vm.state.value.hosts.isEmpty())
+        assertNull("Cold-start locked state must keep cloudAccount null", vm.state.value.cloudAccount)
+
+        // Unlock primary loads secret host & biometric preference
+        vm.unlockWithPassword("Orbit#Primary", onInvalid = {})
+        advanceUntilIdle()
+        assertFalse(vm.state.value.workspaceLocked)
+        assertEquals(1, vm.state.value.hosts.size)
+        assertTrue(vm.state.value.biometricEnabled)
+
+        // Runtime lock purges hosts from heap immediately
+        vm.lockWorkspace()
+        assertTrue(vm.state.value.workspaceLocked)
+        assertTrue(vm.state.value.hosts.isEmpty())
+
+        // Enter duress workspace and try signing in to Orbit Cloud -> plausible-deniability invalidCredentials
+        vm.unlockWithPassword("Orbit!Duress", onInvalid = {})
+        advanceUntilIdle()
+        assertTrue(vm.state.value.alternateWorkspaceActive)
+        val cloudErrors = CloudErrorMessages(
+            invalidCredentials = "ERR_CRED",
+            invalidMfa = "ERR_MFA",
+            sessionExpired = "ERR_EXP",
+            syncNotEnabled = "ERR_NOT_ENABLED",
+            badMasterPassword = "ERR_MASTER",
+            conflict = "ERR_CONFLICT",
+            rateLimited = "ERR_RATE",
+            duressProtectionPending = "ERR_DURESS",
+        )
+        vm.signInOrbitCloud("ops@orbitssh.com", "Account#Pass", "SIGNED_IN", cloudErrors)
+        assertEquals("ERR_CRED", vm.state.value.bannerMessage)
+
+        // Locking during duress suppresses biometric unlock
+        vm.lockWorkspace()
+        assertFalse(vm.state.value.biometricEnabled)
     }
 }

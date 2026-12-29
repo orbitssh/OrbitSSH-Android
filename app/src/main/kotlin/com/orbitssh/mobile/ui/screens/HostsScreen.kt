@@ -133,61 +133,43 @@ fun HostsScreen(
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                if (!state.alternateWorkspaceActive) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        onClick = onImportSshConfig,
+                        shape = RoundedCornerShape(10.dp),
+                        color = OrbitMidnight.Panel,
+                        border = BorderStroke(1.dp, OrbitMidnight.Border),
+                        modifier = Modifier.height(44.dp),
                     ) {
-                        Surface(
-                            onClick = onImportSshConfig,
-                            shape = RoundedCornerShape(10.dp),
-                            color = OrbitMidnight.Panel,
-                            border = BorderStroke(1.dp, OrbitMidnight.Border),
-                            modifier = Modifier.height(44.dp),
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 10.dp),
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 10.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.import_ssh_config_btn),
-                                    color = OrbitMidnight.Foreground,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
-                        }
-                        Surface(
-                            onClick = onAddHost,
-                            shape = RoundedCornerShape(10.dp),
-                            color = OrbitMidnight.Primary,
-                            modifier = Modifier.size(44.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = stringResource(R.string.add_host),
-                                    tint = OrbitMidnight.OnPrimary,
-                                )
-                            }
+                            Text(
+                                text = stringResource(R.string.import_ssh_config_btn),
+                                color = OrbitMidnight.Foreground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                         }
                     }
-                }
-            }
-
-            if (state.alternateWorkspaceActive) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = OrbitMidnight.Warning.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, OrbitMidnight.Warning.copy(alpha = 0.35f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = stringResource(R.string.alt_workspace_banner),
-                        color = OrbitMidnight.Warning,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
+                    Surface(
+                        onClick = onAddHost,
+                        shape = RoundedCornerShape(10.dp),
+                        color = OrbitMidnight.Primary,
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = stringResource(R.string.add_host),
+                                tint = OrbitMidnight.OnPrimary,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -296,7 +278,7 @@ fun HostsScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(R.string.no_hosts), color = OrbitMidnight.Foreground, fontWeight = FontWeight.Medium)
                     Text(
-                        stringResource(if (state.alternateWorkspaceActive) R.string.alt_workspace_banner else R.string.no_hosts_hint),
+                        stringResource(R.string.no_hosts_hint),
                         color = OrbitMidnight.Muted,
                         fontSize = 12.sp,
                     )

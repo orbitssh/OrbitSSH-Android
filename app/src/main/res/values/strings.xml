@@ -32,7 +32,6 @@
     <string name="no_hosts_hint">Tap + to add a server host, or sign in to Orbit Cloud in Settings to sync.</string>
     <string name="no_sessions">No active sessions</string>
     <string name="go_hosts">Connect from Hosts</string>
-    <string name="alt_workspace_banner">Isolated alternate workspace · active sessions disconnected</string>
 
     <string name="team_hosts_header">Team Shared Hosts</string>
     <string name="team_badge_fmt">TEAM · %1$s (%2$s)</string>
@@ -214,7 +213,6 @@
     <string name="duress_status_set">Configured · disconnects sessions and enters isolated space</string>
     <string name="duress_saved">Duress password updated</string>
     <string name="duress_cleared">Duress password removed</string>
-    <string name="exit_alt_workspace">Lock to Exit Alternate Space</string>
     <string name="appearance_title">Terminal &amp; Core</string>
     <string name="font_size_label">Default Font Size</string>
     <string name="core_version_label">Rust SSH Core</string>
@@ -225,6 +223,7 @@
     <string name="unlock">Unlock</string>
     <string name="unlock_biometric">Unlock with Biometrics</string>
     <string name="lock_error">Incorrect password. Try again.</string>
+    <string name="lock_cooldown_fmt">Too many failed attempts. Try again in %1$ds.</string>
 
     <string name="brand_desc">OrbitSSH logo</string>
 

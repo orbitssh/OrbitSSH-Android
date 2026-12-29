@@ -85,6 +85,10 @@ interface VaultStorage {
     suspend fun setDuressPassword(duressChars: CharArray)
     suspend fun clearDuressPassword()
     suspend fun verifyUnlockPassword(attemptChars: CharArray): UnlockMatch
+    suspend fun verifyUnlockPasswordThrottled(
+        attemptChars: CharArray,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): ThrottledUnlockOutcome
 
     // ---- Orbit Cloud Encrypted Session & Atomic Merge Persistence ----
     suspend fun getOrCreateDeviceId(): String
@@ -123,10 +127,11 @@ class SqliteVaultStorage(
     context: Context,
     private val cipher: SecretCipher = AndroidKeystoreSecretCipher(),
     private val pbkdf2Iterations: Int = AppLockVerifier.DEFAULT_ITERATIONS,
+    dbName: String = DB_NAME,
 ) : VaultStorage {
 
     private val mutex = Mutex()
-    private val helper = object : SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+    private val helper = object : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
             db.setForeignKeyConstraintsEnabled(true)
@@ -830,6 +835,8 @@ class SqliteVaultStorage(
                 }
                 val enc = cipher.encrypt(rawRecord, KEY_LOCK_PRIMARY.toByteArray(StandardCharsets.UTF_8))
                 putBlobSetting(db, KEY_LOCK_PRIMARY, enc)
+                db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_LOCK_FAILED_COUNT, KEY_LOCK_COOLDOWN_UNTIL))
+                Unit
             }
         } finally {
             rawRecord.fill(0)
@@ -839,7 +846,11 @@ class SqliteVaultStorage(
     override suspend fun clearAllLockPasswords() = withContext(Dispatchers.IO) {
         mutex.withLock {
             val db = helper.writableDatabase
-            db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_LOCK_PRIMARY, KEY_LOCK_DURESS))
+            db.delete(
+                "kv_settings",
+                "k IN (?, ?, ?, ?)",
+                arrayOf(KEY_LOCK_PRIMARY, KEY_LOCK_DURESS, KEY_LOCK_FAILED_COUNT, KEY_LOCK_COOLDOWN_UNTIL),
+            )
             putTextSetting(db, KEY_BIOMETRIC, "0")
         }
     }
@@ -883,6 +894,61 @@ class SqliteVaultStorage(
         } finally {
             primary?.fill(0)
             duress?.fill(0)
+        }
+    }
+
+    override suspend fun verifyUnlockPasswordThrottled(
+        attemptChars: CharArray,
+        nowEpochMs: Long,
+    ): ThrottledUnlockOutcome = withContext(Dispatchers.Default) {
+        val (primary, duress) = mutex.withLock {
+            val db = helper.writableDatabase
+            val rawCooldownUntil = readLongSettingLocked(db, KEY_LOCK_COOLDOWN_UNTIL)
+            val effectiveCooldownUntil = if (rawCooldownUntil > nowEpochMs + AppLockVerifier.MAX_COOLDOWN_MS) {
+                nowEpochMs + AppLockVerifier.MAX_COOLDOWN_MS
+            } else {
+                rawCooldownUntil
+            }
+            if (effectiveCooldownUntil != rawCooldownUntil) {
+                putTextSetting(db, KEY_LOCK_COOLDOWN_UNTIL, effectiveCooldownUntil.toString())
+            }
+            if (nowEpochMs < effectiveCooldownUntil) {
+                val remainingSecs = ((effectiveCooldownUntil - nowEpochMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                return@withContext ThrottledUnlockOutcome.LockedOut(remainingSecs)
+            }
+            readEncryptedBlobSettingLocked(db, KEY_LOCK_PRIMARY) to readEncryptedBlobSettingLocked(db, KEY_LOCK_DURESS)
+        }
+
+        val outcome = try {
+            AppLockVerifier.evaluateUnlock(attemptChars, primary, duress)
+        } finally {
+            primary?.fill(0)
+            duress?.fill(0)
+        }
+
+        mutex.withLock {
+            val db = helper.writableDatabase
+            when (outcome) {
+                UnlockMatch.PRIMARY -> {
+                    db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_LOCK_FAILED_COUNT, KEY_LOCK_COOLDOWN_UNTIL))
+                    ThrottledUnlockOutcome.Primary
+                }
+                UnlockMatch.DURESS -> {
+                    db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_LOCK_FAILED_COUNT, KEY_LOCK_COOLDOWN_UNTIL))
+                    ThrottledUnlockOutcome.Duress
+                }
+                UnlockMatch.INVALID -> {
+                    val nextFailed = readLongSettingLocked(db, KEY_LOCK_FAILED_COUNT).toInt() + 1
+                    val waitMs = AppLockVerifier.cooldownMsForFailedCount(nextFailed)
+                    putTextSetting(db, KEY_LOCK_FAILED_COUNT, nextFailed.toString())
+                    if (waitMs > 0L) {
+                        putTextSetting(db, KEY_LOCK_COOLDOWN_UNTIL, (nowEpochMs + waitMs).toString())
+                    } else {
+                        db.delete("kv_settings", "k = ?", arrayOf(KEY_LOCK_COOLDOWN_UNTIL))
+                    }
+                    ThrottledUnlockOutcome.Invalid((waitMs / 1000L).toInt())
+                }
+            }
         }
     }
 
@@ -1158,12 +1224,12 @@ class SqliteVaultStorage(
         }
     }
 
-    private fun readMutationRevisionLocked(db: SQLiteDatabase): Long {
+    private fun readLongSettingLocked(db: SQLiteDatabase, key: String): Long {
         return db.query(
             "kv_settings",
             arrayOf("v_text"),
             "k = ?",
-            arrayOf(KEY_LOCAL_MUTATION_REV),
+            arrayOf(key),
             null,
             null,
             null,
@@ -1171,6 +1237,9 @@ class SqliteVaultStorage(
             if (c.moveToFirst() && !c.isNull(0)) c.getString(0).toLongOrNull() ?: 0L else 0L
         }
     }
+
+    private fun readMutationRevisionLocked(db: SQLiteDatabase): Long =
+        readLongSettingLocked(db, KEY_LOCAL_MUTATION_REV)
 
     private fun bumpMutationRevisionLocked(db: SQLiteDatabase) {
         val next = readMutationRevisionLocked(db) + 1L
@@ -1308,6 +1377,8 @@ class SqliteVaultStorage(
         private const val KEY_SFTP_SHOW_HIDDEN = "sftp_show_hidden"
         private const val KEY_LOCK_PRIMARY = "lock_primary_verifier"
         private const val KEY_LOCK_DURESS = "lock_duress_verifier"
+        private const val KEY_LOCK_FAILED_COUNT = "lock_failed_attempts"
+        private const val KEY_LOCK_COOLDOWN_UNTIL = "lock_cooldown_until_ms"
 
         private const val KEY_CLOUD_USER_ID = "cloud_user_id"
         private const val KEY_CLOUD_EMAIL = "cloud_email"
@@ -1354,6 +1425,8 @@ class InMemoryVaultStorage(
     private var prefs = AppPreferences()
     private var encryptedPrimaryVerifier: ByteArray? = null
     private var encryptedDuressVerifier: ByteArray? = null
+    private var lockFailedAttempts: Int = 0
+    private var lockCooldownUntilMs: Long = 0L
     private var cloudAccount: OrbitCloudAccountState? = null
     private var encryptedCloudToken: ByteArray? = null
     private var encryptedCloudMasterPwd: ByteArray? = null
@@ -1517,6 +1590,8 @@ class InMemoryVaultStorage(
                 existingDuress?.fill(0)
             }
             encryptedPrimaryVerifier = cipher.encrypt(raw, "primary".toByteArray(StandardCharsets.UTF_8))
+            lockFailedAttempts = 0
+            lockCooldownUntilMs = 0L
         } finally {
             raw.fill(0)
         }
@@ -1525,6 +1600,8 @@ class InMemoryVaultStorage(
     override suspend fun clearAllLockPasswords() = mutex.withLock {
         encryptedPrimaryVerifier = null
         encryptedDuressVerifier = null
+        lockFailedAttempts = 0
+        lockCooldownUntilMs = 0L
         prefs = prefs.copy(biometricEnabled = false)
     }
 
@@ -1563,6 +1640,49 @@ class InMemoryVaultStorage(
         } finally {
             primary?.fill(0)
             duress?.fill(0)
+        }
+    }
+
+    override suspend fun verifyUnlockPasswordThrottled(
+        attemptChars: CharArray,
+        nowEpochMs: Long,
+    ): ThrottledUnlockOutcome = mutex.withLock {
+        if (lockCooldownUntilMs > nowEpochMs + AppLockVerifier.MAX_COOLDOWN_MS) {
+            lockCooldownUntilMs = nowEpochMs + AppLockVerifier.MAX_COOLDOWN_MS
+        }
+        if (nowEpochMs < lockCooldownUntilMs) {
+            val remainingSecs = ((lockCooldownUntilMs - nowEpochMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+            return@withLock ThrottledUnlockOutcome.LockedOut(remainingSecs)
+        }
+        val primary = encryptedPrimaryVerifier?.let {
+            cipher.decrypt(it, "primary".toByteArray(StandardCharsets.UTF_8))
+        }
+        val duress = encryptedDuressVerifier?.let {
+            cipher.decrypt(it, "duress".toByteArray(StandardCharsets.UTF_8))
+        }
+        val match = try {
+            AppLockVerifier.evaluateUnlock(attemptChars, primary, duress)
+        } finally {
+            primary?.fill(0)
+            duress?.fill(0)
+        }
+        when (match) {
+            UnlockMatch.PRIMARY -> {
+                lockFailedAttempts = 0
+                lockCooldownUntilMs = 0L
+                ThrottledUnlockOutcome.Primary
+            }
+            UnlockMatch.DURESS -> {
+                lockFailedAttempts = 0
+                lockCooldownUntilMs = 0L
+                ThrottledUnlockOutcome.Duress
+            }
+            UnlockMatch.INVALID -> {
+                lockFailedAttempts++
+                val waitMs = AppLockVerifier.cooldownMsForFailedCount(lockFailedAttempts)
+                lockCooldownUntilMs = if (waitMs > 0L) nowEpochMs + waitMs else 0L
+                ThrottledUnlockOutcome.Invalid((waitMs / 1000L).toInt())
+            }
         }
     }
 

@@ -49,18 +49,15 @@ Prerequisites: JDK 17, Android SDK 35 (`build-tools;35.0.0`, `ndk;27.2.12479018`
 Gradle automatically compiles `orbitssh-core` for Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`) and generates Kotlin UniFFI bindings via `:core:bridge:buildRustAndroid` before compiling Kotlin:
 
 ```sh
-# 1. Run Rust unit & end-to-end SSH/SFTP/Cloud-E2EE integration tests
-cd rust && cargo test --locked && cd ..
+# 1. Run Rust unit, SSH E2E, and real OpenSSH sftp-server interop tests
+cd rust && ORBITSSH_REQUIRE_OPENSSH_SFTP=1 cargo test --locked && cd ..
 
-# 2. Run all Gradle unit tests, Lint, Debug APK, and R8-minified Release APK
+# 2. Run all Gradle unit tests, Lint, Debug APK, Android OS androidTest APK, and R8-minified Release APK
 ./gradlew --no-daemon \
-  :core:model:test \
-  :core:storage:testDebugUnitTest \
-  :core:terminal:testDebugUnitTest \
-  :service:session:testDebugUnitTest \
-  :app:testDebugUnitTest \
-  :app:lintDebug \
+  test \
+  lintDebug \
   :app:assembleDebug \
+  :app:assembleDebugAndroidTest \
   :app:assembleRelease
 ```
 
@@ -75,7 +72,8 @@ Outputs:
 - Zero-knowledge Orbit Cloud & Team cryptography: raw account passwords never leave the device (`auth:<email>` PBKDF2-HMAC-SHA256 210k), personal vaults use client-side `AES-256-GCM` (`PBKDF2` 600k / `Argon2id`) with `ETag` conditional writes and optimistic CAS (`mutationRevision`) so concurrent local edits are never overwritten by in-flight sync snapshots, and Team credentials are unsealed via X25519 + HKDF-SHA256 in memory only at connection time.
 - Strict host key verification: async TOFU prompt (decoupled from network handshake timeout) and hard block when a pinned fingerprint changes, with fingerprint inspection and revocation in Settings.
 - Streaming length-verified SFTP uploads and downloads running inside `SshSessionService` (surviving tab/mode switches): downloads stage via app-private `.partial` files with `fsync` + exact byte-count verification before committing to local SAF destinations (cleaning up placeholders on disconnect so zero half-files remain); uploads write sibling `.orbitssh-<uuid>.partial` with `posix-rename@openssh.com` atomic replacement, failing closed by default on legacy SFTP v3 servers without `posix-rename` (requiring explicit user confirmation for deterministic `.orbitssh.bak` backup + in-place overwrite that never unlinks the original path).
-- Real `PBKDF2-HMAC-SHA256` (210,000 iterations) App Lock, Android `BiometricPrompt` unlock, idle background auto-lock, and business-layer isolated Duress workspace (disconnecting live sessions, purging primary vault/cloud state from memory, routing edits to ephemeral decoy storage, blocking all cloud/team/lock operations, and enforcing an offline pending duress-ticket sync barrier until `HTTP 204` activation completes).
+- Real `PBKDF2-HMAC-SHA256` (210,000 iterations) App Lock with persisted exponential backoff cooldown (5s–60s, clock-rollback clamped), cold-start & runtime locked-state heap purge, Android `BiometricPrompt` unlock (suppressed when locking inside duress mode), `VISIBILITY_SECRET` lock-screen foreground notification privacy, idle background auto-lock, and plausible-deniability business-layer isolated Duress workspace (disconnecting live sessions, purging primary vault/cloud state from memory, routing decoy edits to ephemeral storage with zero duress UI banners, blocking cloud/team/lock mutations with plausible-deniability sign-in behavior, and enforcing an offline pending duress-ticket sync barrier until `HTTP 204` activation completes).
+- Verified across real OpenSSH `sftp-server` interop E2E tests (both modern `posix-rename@openssh.com` and `-P posix-rename,hardlink` legacy v3 mode) and Android OS `androidTest` instrumentation covering hardware `AndroidKeyStore`, `SQLiteDatabase` WAL CAS/cooldown persistence, and live JNI UniFFI calls.
 - Zero in-app purchases, pricing, or checkout flows.
 
 ## License

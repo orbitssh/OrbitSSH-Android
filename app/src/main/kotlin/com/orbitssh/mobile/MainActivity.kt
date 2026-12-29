@@ -139,6 +139,7 @@ private fun OrbitAndroidApp(
     val keyImportedText = stringResource(R.string.key_imported)
     val passwordSavedText = stringResource(R.string.password_saved)
     val lockErrorText = stringResource(R.string.lock_error)
+    val lockCooldownTemplate = stringResource(R.string.lock_cooldown_fmt, 999991)
     val lockMinCharsText = stringResource(R.string.lock_min_chars)
     val lockSavedText = stringResource(R.string.lock_saved)
     val lockClearedText = stringResource(R.string.lock_cleared)
@@ -205,6 +206,12 @@ private fun OrbitAndroidApp(
         )
     }
 
+    LaunchedEffect(state.workspaceLocked) {
+        if (!state.workspaceLocked) {
+            lockError = null
+        }
+    }
+
     if (state.workspaceLocked) {
         val canBio = state.biometricEnabled && remember(context) { BiometricUnlockHelper.canAuthenticate(context) }
         LaunchedEffect(state.workspaceLocked, canBio) {
@@ -221,9 +228,13 @@ private fun OrbitAndroidApp(
                 showBiometricButton = canBio,
                 error = lockError,
                 onUnlock = { attempt ->
-                    viewModel.unlockWithPassword(attempt) {
-                        lockError = lockErrorText
-                    }
+                    viewModel.unlockWithPassword(
+                        attempt = attempt,
+                        onInvalid = { lockError = lockErrorText },
+                        onCooldown = { secs ->
+                            lockError = lockCooldownTemplate.replace("999991", secs.toString())
+                        },
+                    )
                 },
                 onBiometricClick = triggerBiometric,
             )

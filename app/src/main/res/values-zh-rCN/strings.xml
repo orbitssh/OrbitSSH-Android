@@ -32,7 +32,6 @@
     <string name="no_hosts_hint">点击右上角 + 添加服务器，或在设置中登录 Orbit Cloud 同步桌面端资产。</string>
     <string name="no_sessions">当前没有活跃会话</string>
     <string name="go_hosts">前往主机列表连接</string>
-    <string name="alt_workspace_banner">当前为本地独立备用工作区 · 活跃会话已自动断开</string>
 
     <string name="team_hosts_header">团队共享主机</string>
     <string name="team_badge_fmt">团队 · %1$s (%2$s)</string>
@@ -214,7 +213,6 @@
     <string name="duress_status_set">已配置 · 输入后自动断开会话并进入隔离工作区</string>
     <string name="duress_saved">胁迫密码已更新</string>
     <string name="duress_cleared">已移除胁迫密码</string>
-    <string name="exit_alt_workspace">锁定以退出备用工作区</string>
     <string name="appearance_title">终端外观与内核</string>
     <string name="font_size_label">默认字号</string>
     <string name="core_version_label">Rust SSH 内核版本</string>
@@ -225,6 +223,7 @@
     <string name="unlock">解锁</string>
     <string name="unlock_biometric">生物识别解锁</string>
     <string name="lock_error">密码不正确，请重试。</string>
+    <string name="lock_cooldown_fmt">密码错误次数过多，请等待 %1$d 秒后重试。</string>
 
     <string name="brand_desc">OrbitSSH 徽标</string>
 

@@ -104,36 +104,9 @@ fun SettingsScreen(
         ) {
             item { Spacer(Modifier.height(4.dp)) }
 
-            if (state.alternateWorkspaceActive) {
-                item {
-                    Surface(
-                        onClick = onLockNow,
-                        shape = RoundedCornerShape(12.dp),
-                        color = OrbitMidnight.Warning.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, OrbitMidnight.Warning.copy(alpha = 0.45f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.exit_alt_workspace),
-                                color = OrbitMidnight.Warning,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text("›", color = OrbitMidnight.Warning, fontSize = 18.sp)
-                        }
-                    }
-                }
-            }
-
             // Orbit Cloud E2EE Sync & Team Shared Vaults Card — strictly ZERO payment, pricing, or upgrade UI
-            if (!state.alternateWorkspaceActive) {
-                item {
-                    Surface(
+            item {
+                Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = OrbitMidnight.Panel,
                         border = BorderStroke(1.dp, OrbitMidnight.Border),
@@ -321,7 +294,6 @@ fun SettingsScreen(
                         }
                     }
                 }
-            }
 
             // Security & Privacy
             item {
@@ -339,31 +311,29 @@ fun SettingsScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
 
-                        if (!state.alternateWorkspaceActive) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { showPrimaryLockDialog = true }
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(stringResource(R.string.lock_setup_title), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        text = if (state.hasPrimaryLockPassword) {
-                                            stringResource(R.string.lock_status_set, state.autoLockTimeoutSeconds)
-                                        } else {
-                                            stringResource(R.string.lock_status_unset)
-                                        },
-                                        color = if (state.hasPrimaryLockPassword) OrbitMidnight.Success else OrbitMidnight.Muted,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                                Text("›", color = OrbitMidnight.Muted, fontSize = 18.sp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !state.alternateWorkspaceActive) { showPrimaryLockDialog = true }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.lock_setup_title), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = if (state.hasPrimaryLockPassword) {
+                                        stringResource(R.string.lock_status_set, state.autoLockTimeoutSeconds)
+                                    } else {
+                                        stringResource(R.string.lock_status_unset)
+                                    },
+                                    color = if (state.hasPrimaryLockPassword) OrbitMidnight.Success else OrbitMidnight.Muted,
+                                    fontSize = 12.sp,
+                                )
                             }
-                            HorizontalDivider(color = OrbitMidnight.Border)
+                            Text("›", color = OrbitMidnight.Muted, fontSize = 18.sp)
                         }
+                        HorizontalDivider(color = OrbitMidnight.Border)
 
                         Row(
                             modifier = Modifier
@@ -408,25 +378,26 @@ fun SettingsScreen(
                         }
                         HorizontalDivider(color = OrbitMidnight.Border)
 
-                        if (!state.alternateWorkspaceActive) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { showPinsDialog = true }
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(stringResource(R.string.pinned_keys_title), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        stringResource(R.string.pinned_keys_count, state.knownHostPins.size),
-                                        color = OrbitMidnight.Muted,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                                Text("›", color = OrbitMidnight.Muted, fontSize = 18.sp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showPinsDialog = true }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.pinned_keys_title), color = OrbitMidnight.Foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    stringResource(R.string.pinned_keys_count, state.knownHostPins.size),
+                                    color = OrbitMidnight.Muted,
+                                    fontSize = 12.sp,
+                                )
                             }
+                            Text("›", color = OrbitMidnight.Muted, fontSize = 18.sp)
+                        }
+
+                        if (!state.alternateWorkspaceActive) {
                             HorizontalDivider(color = OrbitMidnight.Border)
 
                             Row(

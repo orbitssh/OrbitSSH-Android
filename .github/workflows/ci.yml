@@ -62,8 +62,17 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$SDK/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
+      - name: Ensure OpenSSH sftp-server is installed for real interop E2E tests
+        run: |
+          if [ ! -x /usr/lib/openssh/sftp-server ] && [ ! -x /usr/libexec/sftp-server ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-sftp-server
+          fi
+
       - name: Run Rust unit & end-to-end SSH/SFTP integration tests
         working-directory: rust
+        env:
+          ORBITSSH_REQUIRE_OPENSSH_SFTP: "1"
         run: cargo test --locked
 
       - name: Provision release signing keystore if configured
@@ -88,6 +97,7 @@ jobs:
           test
           lintDebug
           :app:assembleDebug
+          :app:assembleDebugAndroidTest
           :app:assembleRelease
 
       - name: Verify Debug & Release APK native libraries, 16KB alignment, and signatures

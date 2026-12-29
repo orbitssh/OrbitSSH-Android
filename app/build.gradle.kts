@@ -12,8 +12,9 @@ android {
         applicationId = "com.orbitssh.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.1"
+        versionCode = 5
+        versionName = "1.0.2"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -23,6 +24,9 @@ android {
     packaging {
         jniLibs {
             excludes += "**/libtermux.so"
+        }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1,LICENSE*}"
         }
     }
 
@@ -88,4 +92,9 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.kotlinx.coroutines.test)
 }
