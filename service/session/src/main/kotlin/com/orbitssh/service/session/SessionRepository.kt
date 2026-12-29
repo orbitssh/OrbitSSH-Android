@@ -70,24 +70,33 @@ interface SessionRepository {
 
     suspend fun openOrRefreshSftp(sessionId: String, path: String? = null)
     suspend fun readSftpText(sessionId: String, path: String): Result<String>
-    suspend fun saveSftpTextAtomic(sessionId: String, path: String, content: String): Result<Unit>
+    suspend fun saveSftpTextAtomic(
+        sessionId: String,
+        path: String,
+        content: String,
+        allowLegacyOverwrite: Boolean = false,
+    ): Result<Unit>
     suspend fun createSftpDir(sessionId: String, parentPath: String, name: String): Result<Unit>
     suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String): Result<Unit>
     suspend fun chmodSftpEntry(sessionId: String, path: String, octalMode: Int): Result<Unit>
     suspend fun deleteSftpEntry(sessionId: String, path: String): Result<Unit>
-    suspend fun uploadSftpStream(
+    fun startSftpUpload(
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
+        allowLegacyOverwrite: Boolean = false,
         openInput: () -> InputStream?,
-    ): Result<Unit>
-    suspend fun downloadSftpStream(
+        onComplete: (Result<Unit>) -> Unit,
+    )
+    fun startSftpDownload(
         sessionId: String,
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
-    ): Result<Unit>
+        onCleanupFailedOutput: () -> Unit = {},
+        onComplete: (Result<Unit>) -> Unit,
+    )
     fun cancelSftpTransfer(sessionId: String)
 }
 
@@ -228,9 +237,14 @@ class AndroidSessionRepository(
         return svc.readSftpText(sessionId, path)
     }
 
-    override suspend fun saveSftpTextAtomic(sessionId: String, path: String, content: String): Result<Unit> {
+    override suspend fun saveSftpTextAtomic(
+        sessionId: String,
+        path: String,
+        content: String,
+        allowLegacyOverwrite: Boolean,
+    ): Result<Unit> {
         val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
-        return svc.saveSftpTextAtomic(sessionId, path, content)
+        return svc.saveSftpTextAtomic(sessionId, path, content, allowLegacyOverwrite)
     }
 
     override suspend fun createSftpDir(sessionId: String, parentPath: String, name: String): Result<Unit> {
@@ -253,25 +267,53 @@ class AndroidSessionRepository(
         return svc.deleteSftpEntry(sessionId, path)
     }
 
-    override suspend fun uploadSftpStream(
+    override fun startSftpUpload(
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
+        allowLegacyOverwrite: Boolean,
         openInput: () -> InputStream?,
-    ): Result<Unit> {
-        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
-        return svc.uploadSftpStream(sessionId, remoteDirPath, fileName, totalBytes, openInput)
+        onComplete: (Result<Unit>) -> Unit,
+    ) {
+        val svc = serviceRef.value
+        if (svc == null) {
+            onComplete(Result.failure(IllegalStateException("Service unavailable")))
+            return
+        }
+        svc.startSftpUpload(
+            sessionId = sessionId,
+            remoteDirPath = remoteDirPath,
+            fileName = fileName,
+            totalBytes = totalBytes,
+            allowLegacyOverwrite = allowLegacyOverwrite,
+            openInput = openInput,
+            onComplete = onComplete,
+        )
     }
 
-    override suspend fun downloadSftpStream(
+    override fun startSftpDownload(
         sessionId: String,
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
-    ): Result<Unit> {
-        val svc = serviceRef.value ?: return Result.failure(IllegalStateException("Service unavailable"))
-        return svc.downloadSftpStream(sessionId, remoteFilePath, fileName, openOutput)
+        onCleanupFailedOutput: () -> Unit,
+        onComplete: (Result<Unit>) -> Unit,
+    ) {
+        val svc = serviceRef.value
+        if (svc == null) {
+            runCatching { onCleanupFailedOutput() }
+            onComplete(Result.failure(IllegalStateException("Service unavailable")))
+            return
+        }
+        svc.startSftpDownload(
+            sessionId = sessionId,
+            remoteFilePath = remoteFilePath,
+            fileName = fileName,
+            openOutput = openOutput,
+            onCleanupFailedOutput = onCleanupFailedOutput,
+            onComplete = onComplete,
+        )
     }
 
     override fun cancelSftpTransfer(sessionId: String) {
@@ -279,7 +321,7 @@ class AndroidSessionRepository(
     }
 }
 
-class NoOpSessionRepository : SessionRepository {
+open class NoOpSessionRepository : SessionRepository {
     override val sessions: StateFlow<List<LiveSshSession>> = MutableStateFlow(emptyList())
     override val activeForwards: StateFlow<Map<String, Int>> = MutableStateFlow(emptyMap())
     var disconnectAllCount: Int = 0
@@ -337,8 +379,12 @@ class NoOpSessionRepository : SessionRepository {
     override suspend fun readSftpText(sessionId: String, path: String): Result<String> =
         Result.failure(UnsupportedOperationException())
 
-    override suspend fun saveSftpTextAtomic(sessionId: String, path: String, content: String): Result<Unit> =
-        Result.failure(UnsupportedOperationException())
+    override suspend fun saveSftpTextAtomic(
+        sessionId: String,
+        path: String,
+        content: String,
+        allowLegacyOverwrite: Boolean,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException())
 
     override suspend fun createSftpDir(sessionId: String, parentPath: String, name: String): Result<Unit> =
         Result.failure(UnsupportedOperationException())
@@ -352,20 +398,24 @@ class NoOpSessionRepository : SessionRepository {
     override suspend fun deleteSftpEntry(sessionId: String, path: String): Result<Unit> =
         Result.failure(UnsupportedOperationException())
 
-    override suspend fun uploadSftpStream(
+    override fun startSftpUpload(
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
+        allowLegacyOverwrite: Boolean,
         openInput: () -> InputStream?,
-    ): Result<Unit> = Result.failure(UnsupportedOperationException())
+        onComplete: (Result<Unit>) -> Unit,
+    ) = onComplete(Result.failure(UnsupportedOperationException()))
 
-    override suspend fun downloadSftpStream(
+    override fun startSftpDownload(
         sessionId: String,
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
-    ): Result<Unit> = Result.failure(UnsupportedOperationException())
+        onCleanupFailedOutput: () -> Unit,
+        onComplete: (Result<Unit>) -> Unit,
+    ) = onComplete(Result.failure(UnsupportedOperationException()))
 
     override fun cancelSftpTransfer(sessionId: String) = Unit
 }

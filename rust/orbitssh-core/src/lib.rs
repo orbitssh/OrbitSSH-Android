@@ -56,6 +56,8 @@ pub enum OrbitCoreError {
     Terminal { detail: String },
     #[error("SFTP error: {detail}")]
     Sftp { detail: String },
+    #[error("Legacy SFTP server does not support atomic posix-rename")]
+    SftpNonAtomicUnsupported,
     #[error("Port forward error: {detail}")]
     PortForward { detail: String },
     #[error("Crypto error: {detail}")]

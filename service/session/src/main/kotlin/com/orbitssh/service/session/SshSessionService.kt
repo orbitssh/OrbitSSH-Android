@@ -41,14 +41,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.orbitssh_core.OrbitCoreException
 import uniffi.orbitssh_core.OrbitPortForward
+import uniffi.orbitssh_core.OrbitSftpDownloadInterface
 import uniffi.orbitssh_core.OrbitSftpSession
 import uniffi.orbitssh_core.OrbitSshSession
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+class SftpLegacyNonAtomicOverwriteRequiredException :
+    Exception("Legacy SFTP server lacks atomic posix-rename; explicit confirmation is required")
 
 enum class SessionStatus {
     CONNECTED,
@@ -194,6 +202,25 @@ class SshSessionService : Service() {
                 onSendBytes = writer::enqueueBytes,
                 onResizePty = writer::enqueueResize,
             )
+
+            // Open shell BEFORE committing as CONNECTED so a shell/PTY failure never produces a false success!
+            try {
+                openShellOrThrow(
+                    sessionId = sessionId,
+                    sshSession = sshSession,
+                    controller = controller,
+                    writer = writer,
+                    cols = cols,
+                    rows = rows,
+                )
+            } catch (shellErr: Throwable) {
+                controller.markClosed()
+                writer.close()
+                runCatching { sshSession.disconnect() }
+                runCatching { sshSession.close() }
+                throw shellErr
+            }
+
             val live = LiveSshSession(
                 id = sessionId,
                 host = host,
@@ -204,8 +231,6 @@ class SshSessionService : Service() {
             )
             _sessions.update { it + live }
             startSelfAndEnterForeground(_sessions.value.size)
-
-            attachShellToSession(sessionId, sshSession, controller, writer, cols, rows)
             return live
         } catch (t: Throwable) {
             if (jumpSession != null) {
@@ -265,13 +290,6 @@ class SshSessionService : Service() {
                 )
             }
 
-            cancelSftpTransfer(sessionId)
-            stopForwardsForSession(sessionId)
-            existing.writer.close()
-            serviceScope.launch {
-                closeNativeHandles(existing)
-            }
-
             val newWriter = SequentialSessionWriter(
                 scope = serviceScope,
                 onWriteBytes = { bytes -> sshSession.writeInput(bytes) },
@@ -283,6 +301,31 @@ class SshSessionService : Service() {
                 },
             )
             val controller = existing.terminal
+
+            // Open shell on the new transport BEFORE replacing the session state or printing [Reconnected]!
+            try {
+                openShellOrThrow(
+                    sessionId = sessionId,
+                    sshSession = sshSession,
+                    controller = controller,
+                    writer = newWriter,
+                    cols = controller.cols,
+                    rows = controller.rows,
+                )
+            } catch (shellErr: Throwable) {
+                newWriter.close()
+                runCatching { sshSession.disconnect() }
+                runCatching { sshSession.close() }
+                throw shellErr
+            }
+
+            cancelSftpTransfer(sessionId)
+            stopForwardsForSession(sessionId)
+            existing.writer.close()
+            serviceScope.launch {
+                closeNativeHandles(existing)
+            }
+
             controller.rebindTransport(
                 newOnSendBytes = newWriter::enqueueBytes,
                 newOnResizePty = newWriter::enqueueResize,
@@ -306,14 +349,6 @@ class SshSessionService : Service() {
             _sessions.update { list -> list.map { if (it.id == sessionId) updated else it } }
             startSelfAndEnterForeground(_sessions.value.size)
 
-            attachShellToSession(
-                sessionId = sessionId,
-                sshSession = sshSession,
-                controller = controller,
-                writer = newWriter,
-                cols = controller.cols,
-                rows = controller.rows,
-            )
             if (hadSftpLoaded) {
                 serviceScope.launch {
                     openOrRefreshSftp(sessionId, prevSftpPath)
@@ -329,7 +364,7 @@ class SshSessionService : Service() {
         }
     }
 
-    private suspend fun attachShellToSession(
+    private suspend fun openShellOrThrow(
         sessionId: String,
         sshSession: OrbitSshSession,
         controller: OrbitTerminalController,
@@ -337,51 +372,37 @@ class SshSessionService : Service() {
         cols: Int,
         rows: Int,
     ) {
-        runCatching {
-            coreBridge.openShell(
-                session = sshSession,
-                cols = cols,
-                rows = rows,
-                onOutput = { data ->
-                    val current = _sessions.value.firstOrNull { it.id == sessionId }
-                    if (current != null && current.sshSession === sshSession) {
-                        controller.appendOutput(data)
-                    }
-                },
-                onClosed = { reason ->
-                    val current = _sessions.value.firstOrNull { it.id == sessionId }
-                    if (current != null && current.sshSession === sshSession) {
-                        controller.markClosed()
-                        writer.close()
-                        cancelSftpTransfer(sessionId)
-                        stopForwardsForSession(sessionId)
-                        val msg = "\r\n\u001B[90m[Session closed: $reason]\u001B[0m\r\n"
-                        controller.appendOutput(msg.toByteArray(StandardCharsets.UTF_8))
-                        _sessions.update { list ->
-                            list.map {
-                                if (it.id == sessionId && it.sshSession === sshSession) {
-                                    it.copy(status = SessionStatus.CLOSED, closedReason = reason, sftpTransfer = null)
-                                } else {
-                                    it
-                                }
+        coreBridge.openShell(
+            session = sshSession,
+            cols = cols,
+            rows = rows,
+            onOutput = { data ->
+                val current = _sessions.value.firstOrNull { it.id == sessionId }
+                if (current == null || current.sshSession === sshSession) {
+                    controller.appendOutput(data)
+                }
+            },
+            onClosed = { reason ->
+                val current = _sessions.value.firstOrNull { it.id == sessionId }
+                if (current != null && current.sshSession === sshSession) {
+                    controller.markClosed()
+                    writer.close()
+                    cancelSftpTransfer(sessionId)
+                    stopForwardsForSession(sessionId)
+                    val msg = "\r\n\u001B[90m[Session closed: $reason]\u001B[0m\r\n"
+                    controller.appendOutput(msg.toByteArray(StandardCharsets.UTF_8))
+                    _sessions.update { list ->
+                        list.map {
+                            if (it.id == sessionId && it.sshSession === sshSession) {
+                                it.copy(status = SessionStatus.CLOSED, closedReason = reason, sftpTransfer = null)
+                            } else {
+                                it
                             }
                         }
                     }
-                },
-            )
-        }.onFailure { err ->
-            controller.markClosed()
-            writer.close()
-            _sessions.update { list ->
-                list.map {
-                    if (it.id == sessionId && it.sshSession === sshSession) {
-                        it.copy(status = SessionStatus.ERROR, closedReason = err.message)
-                    } else {
-                        it
-                    }
                 }
-            }
-        }
+            },
+        )
     }
 
     fun applyThemeToAll(theme: TerminalThemeId) {
@@ -544,12 +565,27 @@ class SshSessionService : Service() {
         }
     }
 
-    suspend fun saveSftpTextAtomic(sessionId: String, path: String, content: String): Result<Unit> {
-        return runCatching {
+    suspend fun saveSftpTextAtomic(
+        sessionId: String,
+        path: String,
+        content: String,
+        allowLegacyOverwrite: Boolean = false,
+    ): Result<Unit> {
+        return try {
             val sftp = ensureSftpSession(sessionId)
-            coreBridge.writeFileAtomic(sftp, path, content.toByteArray(StandardCharsets.UTF_8))
+            coreBridge.writeFileSafe(
+                sftp = sftp,
+                path = path,
+                content = content.toByteArray(StandardCharsets.UTF_8),
+                allowLegacyOverwrite = allowLegacyOverwrite,
+            )
             val curDir = _sessions.value.firstOrNull { it.id == sessionId }?.currentSftpPath
             if (curDir != null) openOrRefreshSftp(sessionId, curDir)
+            Result.success(Unit)
+        } catch (_: OrbitCoreException.SftpNonAtomicUnsupported) {
+            Result.failure(SftpLegacyNonAtomicOverwriteRequiredException())
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -599,11 +635,79 @@ class SshSessionService : Service() {
         updateSession(sessionId) { it.copy(sftpTransfer = null) }
     }
 
+    /**
+     * Launches an SFTP upload inside [serviceScope] (ForegroundService) so UI screen/tab switches
+     * never cancel an active file transfer.
+     */
+    fun startSftpUpload(
+        sessionId: String,
+        remoteDirPath: String,
+        fileName: String,
+        totalBytes: Long,
+        allowLegacyOverwrite: Boolean = false,
+        openInput: () -> InputStream?,
+        onComplete: (Result<Unit>) -> Unit,
+    ) {
+        cancelSftpTransfer(sessionId)
+        val job = serviceScope.launch {
+            val result = try {
+                uploadSftpStream(
+                    sessionId = sessionId,
+                    remoteDirPath = remoteDirPath,
+                    fileName = fileName,
+                    totalBytes = totalBytes,
+                    allowLegacyOverwrite = allowLegacyOverwrite,
+                    openInput = openInput,
+                )
+            } catch (ce: CancellationException) {
+                Result.failure(ce)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                onComplete(result)
+            }
+        }
+        activeTransfers[sessionId] = job
+    }
+
+    /**
+     * Launches an SFTP download inside [serviceScope] (ForegroundService), staging to an app-private
+     * `.partial` cache file and committing to [openOutput] ONLY after exact byte-length verification.
+     */
+    fun startSftpDownload(
+        sessionId: String,
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+        onCleanupFailedOutput: () -> Unit = {},
+        onComplete: (Result<Unit>) -> Unit,
+    ) {
+        cancelSftpTransfer(sessionId)
+        val job = serviceScope.launch {
+            val result = try {
+                downloadSftpStream(
+                    sessionId = sessionId,
+                    remoteFilePath = remoteFilePath,
+                    fileName = fileName,
+                    openOutput = openOutput,
+                    onCleanupFailedOutput = onCleanupFailedOutput,
+                )
+            } catch (ce: CancellationException) {
+                runCatching { onCleanupFailedOutput() }
+                Result.failure(ce)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                onComplete(result)
+            }
+        }
+        activeTransfers[sessionId] = job
+    }
+
     suspend fun uploadSftpStream(
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
+        allowLegacyOverwrite: Boolean = false,
         openInput: () -> InputStream?,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanName = sanitizeSingleFileName(fileName)
@@ -626,7 +730,13 @@ class SshSessionService : Service() {
         try {
             val sftp = ensureSftpSession(sessionId)
             val input = openInput() ?: throw IllegalStateException("Unable to read selected local file")
-            val uploadHandle = coreBridge.beginUploadAtomic(sftp, targetPath)
+            val expectedBytes = totalBytes.takeIf { it > 0L }
+            val uploadHandle = coreBridge.beginUpload(
+                sftp = sftp,
+                remotePath = targetPath,
+                expectedBytes = expectedBytes,
+                allowLegacyOverwrite = allowLegacyOverwrite,
+            )
             try {
                 input.use { stream ->
                     val buffer = ByteArray(STREAM_CHUNK_BYTES)
@@ -661,6 +771,8 @@ class SshSessionService : Service() {
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
+        } catch (_: OrbitCoreException.SftpNonAtomicUnsupported) {
+            Result.failure(SftpLegacyNonAtomicOverwriteRequiredException())
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
@@ -674,51 +786,34 @@ class SshSessionService : Service() {
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
+        onCleanupFailedOutput: () -> Unit = {},
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val job = currentCoroutineContext()[Job]
         if (job != null) activeTransfers[sessionId] = job
+        val stagingDir = File(cacheDir, "sftp_staging")
 
         try {
             val sftp = ensureSftpSession(sessionId)
             val downloadHandle = coreBridge.beginDownload(sftp, remoteFilePath)
-            val totalBytes = downloadHandle.totalBytes().toLong()
-            updateSession(sessionId) {
-                it.copy(
-                    sftpTransfer = SftpTransferProgress(
-                        direction = SftpTransferDirection.DOWNLOAD,
-                        fileName = fileName,
-                        transferredBytes = 0L,
-                        totalBytes = totalBytes,
-                    ),
-                )
-            }
-            try {
-                val output = openOutput() ?: throw IllegalStateException("Unable to open local destination file")
-                output.use { stream ->
-                    var downloaded = 0L
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val chunk = downloadHandle.readChunk(STREAM_CHUNK_BYTES.toUInt())
-                        if (chunk.isEmpty()) break
-                        stream.write(chunk)
-                        downloaded += chunk.size
-                        updateSession(sessionId) {
-                            it.copy(
-                                sftpTransfer = SftpTransferProgress(
-                                    direction = SftpTransferDirection.DOWNLOAD,
-                                    fileName = fileName,
-                                    transferredBytes = downloaded,
-                                    totalBytes = totalBytes.coerceAtLeast(downloaded),
-                                ),
-                            )
-                        }
+            executeStagedVerifiedDownload(
+                stagingDir = stagingDir,
+                downloadHandle = downloadHandle,
+                chunkBytes = STREAM_CHUNK_BYTES,
+                onProgress = { transferred, total ->
+                    updateSession(sessionId) {
+                        it.copy(
+                            sftpTransfer = SftpTransferProgress(
+                                direction = SftpTransferDirection.DOWNLOAD,
+                                fileName = fileName,
+                                transferredBytes = transferred,
+                                totalBytes = total,
+                            ),
+                        )
                     }
-                    stream.flush()
-                }
-            } finally {
-                runCatching { downloadHandle.closeStream() }
-                runCatching { downloadHandle.close() }
-            }
+                },
+                openOutput = openOutput,
+                onCleanupFailedOutput = onCleanupFailedOutput,
+            )
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
@@ -824,5 +919,74 @@ class SshSessionService : Service() {
         private const val NOTIFICATION_ID = 4102
         private const val STREAM_CHUNK_BYTES = 64 * 1024
         const val ACTION_DISCONNECT_ALL = "com.orbitssh.service.session.DISCONNECT_ALL"
+    }
+}
+
+internal suspend fun executeStagedVerifiedDownload(
+    stagingDir: File,
+    downloadHandle: OrbitSftpDownloadInterface,
+    chunkBytes: Int = 64 * 1024,
+    onProgress: (transferredBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    openOutput: () -> OutputStream?,
+    onCleanupFailedOutput: () -> Unit = {},
+) {
+    stagingDir.mkdirs()
+    val stagingFile = File(stagingDir, "dl-${UUID.randomUUID()}.partial")
+    var committedToDestination = false
+
+    try {
+        val totalBytes = downloadHandle.totalBytes().toLong()
+        if (totalBytes < 0L) {
+            throw IllegalStateException("Invalid remote file size")
+        }
+        onProgress(0L, totalBytes)
+
+        FileOutputStream(stagingFile).use { stageOut ->
+            var downloaded = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val chunk = downloadHandle.readChunk(chunkBytes.toUInt())
+                if (chunk.isEmpty()) break
+                stageOut.write(chunk)
+                downloaded += chunk.size
+                onProgress(downloaded, totalBytes)
+            }
+            stageOut.flush()
+            stageOut.fd.sync()
+        }
+        currentCoroutineContext().ensureActive()
+        val verifiedBytes = downloadHandle.finishVerified().toLong()
+        if (verifiedBytes != totalBytes || stagingFile.length() != totalBytes) {
+            throw IllegalStateException(
+                "Truncated SFTP download: expected $totalBytes bytes, staged ${stagingFile.length()} bytes",
+            )
+        }
+
+        // Commit verified complete staging file to user's SAF destination
+        val output = openOutput() ?: throw IllegalStateException("Unable to open local destination file")
+        output.use { dst ->
+            FileInputStream(stagingFile).use { src ->
+                val copyBuf = ByteArray(chunkBytes)
+                var copied = 0L
+                while (true) {
+                    val n = src.read(copyBuf)
+                    if (n <= 0) break
+                    dst.write(copyBuf, 0, n)
+                    copied += n
+                }
+                dst.flush()
+                if (copied != totalBytes) {
+                    throw IllegalStateException("Local write incomplete ($copied / $totalBytes bytes)")
+                }
+            }
+        }
+        committedToDestination = true
+    } finally {
+        runCatching { downloadHandle.closeStream() }
+        runCatching { (downloadHandle as? AutoCloseable)?.close() }
+        runCatching { stagingFile.delete() }
+        if (!committedToDestination) {
+            runCatching { onCleanupFailedOutput() }
+        }
     }
 }

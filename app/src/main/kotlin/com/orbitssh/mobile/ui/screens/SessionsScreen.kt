@@ -2,6 +2,7 @@ package com.orbitssh.mobile.ui.screens
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,6 +63,7 @@ import com.orbitssh.mobile.ui.OrbitUiState
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionStatus
+import com.orbitssh.service.session.SftpLegacyNonAtomicOverwriteRequiredException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.InputStream
@@ -82,24 +84,33 @@ fun SessionsScreen(
     onGoHosts: () -> Unit,
     onLoadSftp: suspend (sessionId: String, path: String?) -> Unit,
     onReadSftpFile: suspend (sessionId: String, path: String) -> Result<String>,
-    onSaveSftpFile: suspend (sessionId: String, path: String, content: String) -> Result<Unit>,
+    onSaveSftpFile: suspend (
+        sessionId: String,
+        path: String,
+        content: String,
+        allowLegacyOverwrite: Boolean,
+    ) -> Result<Unit>,
     onCreateSftpDir: suspend (sessionId: String, parentPath: String, name: String) -> Result<Unit>,
     onRenameSftpEntry: suspend (sessionId: String, oldPath: String, newName: String) -> Result<Unit>,
     onChmodSftpEntry: suspend (sessionId: String, path: String, octalMode: Int) -> Result<Unit>,
     onDeleteSftpEntry: suspend (sessionId: String, path: String) -> Result<Unit>,
-    onUploadSftpStream: suspend (
+    onStartSftpUpload: (
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
+        allowLegacyOverwrite: Boolean,
         openInput: () -> InputStream?,
-    ) -> Result<Unit>,
-    onDownloadSftpStream: suspend (
+        onComplete: (Result<Unit>) -> Unit,
+    ) -> Unit,
+    onStartSftpDownload: (
         sessionId: String,
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
-    ) -> Result<Unit>,
+        onCleanupFailedOutput: () -> Unit,
+        onComplete: (Result<Unit>) -> Unit,
+    ) -> Unit,
     onCancelSftpTransfer: (sessionId: String) -> Unit,
     onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -351,16 +362,31 @@ fun SessionsScreen(
                     onDeleteSftpEntry(active.id, path)
                 },
                 onReadFile = { filePath -> onReadSftpFile(active.id, filePath) },
-                onSaveFile = { filePath, content ->
-                    onSaveSftpFile(active.id, filePath, content).also { res ->
+                onSaveFile = { filePath, content, allowLegacy ->
+                    onSaveSftpFile(active.id, filePath, content, allowLegacy).also { res ->
                         if (res.isSuccess) onBannerMessage(savedToast)
                     }
                 },
-                onUploadStream = { fileName, totalBytes, openInput ->
-                    onUploadSftpStream(active.id, active.currentSftpPath, fileName, totalBytes, openInput)
+                onStartUpload = { fileName, totalBytes, allowLegacy, openInput, onDone ->
+                    onStartSftpUpload(
+                        active.id,
+                        active.currentSftpPath,
+                        fileName,
+                        totalBytes,
+                        allowLegacy,
+                        openInput,
+                        onDone,
+                    )
                 },
-                onDownloadStream = { remotePath, fileName, openOutput ->
-                    onDownloadSftpStream(active.id, remotePath, fileName, openOutput)
+                onStartDownload = { remotePath, fileName, openOutput, onCleanup, onDone ->
+                    onStartSftpDownload(
+                        active.id,
+                        remotePath,
+                        fileName,
+                        openOutput,
+                        onCleanup,
+                        onDone,
+                    )
                 },
                 onCancelTransfer = { onCancelSftpTransfer(active.id) },
                 onBannerMessage = onBannerMessage,
@@ -469,6 +495,11 @@ private fun StatsKvRow(label: String, value: String) {
     }
 }
 
+private data class PendingLegacyOverwritePrompt(
+    val displayName: String,
+    val retryAction: () -> Unit,
+)
+
 @Composable
 private fun SftpBrowserPanel(
     session: LiveSshSession,
@@ -481,14 +512,27 @@ private fun SftpBrowserPanel(
     onChmodEntry: suspend (String, Int) -> Result<Unit>,
     onDeleteEntry: suspend (String) -> Result<Unit>,
     onReadFile: suspend (String) -> Result<String>,
-    onSaveFile: suspend (String, String) -> Result<Unit>,
-    onUploadStream: suspend (String, Long, () -> InputStream?) -> Result<Unit>,
-    onDownloadStream: suspend (String, String, () -> OutputStream?) -> Result<Unit>,
+    onSaveFile: suspend (String, String, Boolean) -> Result<Unit>,
+    onStartUpload: (
+        fileName: String,
+        totalBytes: Long,
+        allowLegacyOverwrite: Boolean,
+        openInput: () -> InputStream?,
+        onComplete: (Result<Unit>) -> Unit,
+    ) -> Unit,
+    onStartDownload: (
+        remoteFilePath: String,
+        fileName: String,
+        openOutput: () -> OutputStream?,
+        onCleanupFailedOutput: () -> Unit,
+        onComplete: (Result<Unit>) -> Unit,
+    ) -> Unit,
     onCancelTransfer: () -> Unit,
     onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
     val scope = rememberCoroutineScope()
 
     val uploadDoneToast = stringResource(R.string.sftp_upload_done)
@@ -509,30 +553,45 @@ private fun SftpBrowserPanel(
     var chmodEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var chmodText by remember { mutableStateOf("") }
     var deletingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var legacyOverwritePrompt by remember { mutableStateOf<PendingLegacyOverwritePrompt?>(null) }
 
     var editingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var editorText by remember { mutableStateOf("") }
     var editorBusy by remember { mutableStateOf(false) }
     var editorError by remember { mutableStateOf<String?>(null) }
 
+    fun launchBackgroundUpload(uri: Uri, displayName: String, sizeBytes: Long, allowLegacy: Boolean) {
+        onStartUpload(
+            displayName,
+            sizeBytes,
+            allowLegacy,
+            { appContext.contentResolver.openInputStream(uri) },
+        ) { res ->
+            res.onSuccess {
+                onBannerMessage(uploadDoneToast)
+            }.onFailure { err ->
+                when (err) {
+                    is CancellationException -> onBannerMessage(cancelledToast)
+                    is SftpLegacyNonAtomicOverwriteRequiredException -> {
+                        legacyOverwritePrompt = PendingLegacyOverwritePrompt(
+                            displayName = displayName,
+                            retryAction = {
+                                launchBackgroundUpload(uri, displayName, sizeBytes, allowLegacy = true)
+                            },
+                        )
+                    }
+                    else -> onBannerMessage(err.message ?: uploadDoneToast)
+                }
+            }
+        }
+    }
+
     val uploadLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         val (displayName, sizeBytes) = resolveLocalDocumentMeta(context, uri)
-        scope.launch {
-            try {
-                onUploadStream(displayName, sizeBytes) {
-                    context.contentResolver.openInputStream(uri)
-                }.onSuccess {
-                    onBannerMessage(uploadDoneToast)
-                }.onFailure { err ->
-                    onBannerMessage(err.message ?: uploadDoneToast)
-                }
-            } catch (_: CancellationException) {
-                onBannerMessage(cancelledToast)
-            }
-        }
+        launchBackgroundUpload(uri, displayName, sizeBytes, allowLegacy = false)
     }
 
     val downloadLauncher = rememberLauncherForActivityResult(
@@ -541,18 +600,25 @@ private fun SftpBrowserPanel(
         val target = pendingDownloadEntry
         pendingDownloadEntry = null
         if (uri == null || target == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            try {
-                onDownloadStream(target.path, target.name) {
-                    context.contentResolver.openOutputStream(uri, "wt")
-                        ?: context.contentResolver.openOutputStream(uri)
-                }.onSuccess {
-                    onBannerMessage(downloadDoneToast)
-                }.onFailure { err ->
+        onStartDownload(
+            target.path,
+            target.name,
+            {
+                appContext.contentResolver.openOutputStream(uri, "wt")
+                    ?: appContext.contentResolver.openOutputStream(uri)
+            },
+            {
+                runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+            },
+        ) { res ->
+            res.onSuccess {
+                onBannerMessage(downloadDoneToast)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    onBannerMessage(cancelledToast)
+                } else {
                     onBannerMessage(err.message ?: downloadDoneToast)
                 }
-            } catch (_: CancellationException) {
-                onBannerMessage(cancelledToast)
             }
         }
     }
@@ -1149,10 +1215,28 @@ private fun SftpBrowserPanel(
                     enabled = !editorBusy && editorError == null,
                     onClick = {
                         editorBusy = true
+                        val snapshotContent = editorText
                         scope.launch {
-                            onSaveFile(openEntry.path, editorText)
+                            onSaveFile(openEntry.path, snapshotContent, false)
                                 .onSuccess { editingEntry = null }
-                                .onFailure { editorError = it.message }
+                                .onFailure { err ->
+                                    if (err is SftpLegacyNonAtomicOverwriteRequiredException) {
+                                        legacyOverwritePrompt = PendingLegacyOverwritePrompt(
+                                            displayName = openEntry.name,
+                                            retryAction = {
+                                                editorBusy = true
+                                                scope.launch {
+                                                    onSaveFile(openEntry.path, snapshotContent, true)
+                                                        .onSuccess { editingEntry = null }
+                                                        .onFailure { e2 -> editorError = e2.message }
+                                                    editorBusy = false
+                                                }
+                                            },
+                                        )
+                                    } else {
+                                        editorError = err.message
+                                    }
+                                }
                             editorBusy = false
                         }
                     },
@@ -1169,6 +1253,48 @@ private fun SftpBrowserPanel(
                     enabled = !editorBusy,
                     onClick = { editingEntry = null },
                 ) {
+                    Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
+                }
+            },
+        )
+    }
+
+    val legacyPrompt = legacyOverwritePrompt
+    if (legacyPrompt != null) {
+        AlertDialog(
+            onDismissRequest = { legacyOverwritePrompt = null },
+            containerColor = OrbitMidnight.Panel,
+            title = {
+                Text(
+                    stringResource(R.string.sftp_legacy_overwrite_title),
+                    color = OrbitMidnight.Warning,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Text(
+                    stringResource(R.string.sftp_legacy_overwrite_desc, legacyPrompt.displayName),
+                    color = OrbitMidnight.Foreground,
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val action = legacyPrompt.retryAction
+                        legacyOverwritePrompt = null
+                        action()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OrbitMidnight.Warning,
+                        contentColor = OrbitMidnight.OnPrimary,
+                    ),
+                ) {
+                    Text(stringResource(R.string.sftp_legacy_overwrite_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { legacyOverwritePrompt = null }) {
                     Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
                 }
             },

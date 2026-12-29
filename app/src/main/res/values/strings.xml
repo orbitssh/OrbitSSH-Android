@@ -274,4 +274,9 @@
     <string name="duress_cloud_purge">Purge Cloud</string>
     <string name="duress_cloud_desc">Pre-issues an encrypted ticket activated automatically if the duress password is entered.</string>
     <string name="duress_cloud_saved">Duress cloud protection updated</string>
+    <string name="cloud_err_duress_pending">Pending duress cloud protection must be delivered before cloud sync can run</string>
+
+    <string name="sftp_legacy_overwrite_title">Non-Atomic Legacy SFTP Server</string>
+    <string name="sftp_legacy_overwrite_desc">This server does not support atomic posix-rename. Create a sibling .orbitssh.bak backup and overwrite %1$s in place?</string>
+    <string name="sftp_legacy_overwrite_confirm">Backup &amp; Overwrite</string>
 </resources>

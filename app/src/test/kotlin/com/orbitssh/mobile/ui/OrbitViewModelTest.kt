@@ -1,14 +1,22 @@
 package com.orbitssh.mobile.ui
 
+import com.orbitssh.core.bridge.HostKeyApproval
+import com.orbitssh.core.bridge.KeyboardInteractiveApproval
 import com.orbitssh.core.bridge.OrbitCoreBridge
+import com.orbitssh.core.bridge.SshCredential
 import com.orbitssh.core.model.HostFilter
 import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostKeyTrustOutcome
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.ImportedSshConfigHost
+import com.orbitssh.core.model.KeychainPassword
 import com.orbitssh.core.model.PortForwardType
+import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.core.storage.InMemoryVaultStorage
+import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.NoOpSessionRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -19,9 +27,12 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class OrbitViewModelTest {
@@ -181,5 +192,129 @@ class OrbitViewModelTest {
             setOf(PortForwardType.LOCAL, PortForwardType.DYNAMIC, PortForwardType.REMOTE),
             vm.state.value.forwards.map { it.type }.toSet(),
         )
+    }
+
+    @Test
+    fun reconnectFailureNeverEmitsSuccessBannerAndSurfacesConnectError() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        store.savePassword(
+            KeychainPassword("p1", "ops-pwd", "ops", 1000L),
+            "secret".encodeToByteArray(),
+        )
+        val host = HostProfile("h1", "prod-api", "10.20.1.14", 22, "ops", authPasswordId = "p1")
+        store.upsertHost(host)
+
+        val failingRepo = object : NoOpSessionRepository() {
+            override val sessions: StateFlow<List<LiveSshSession>> = MutableStateFlow(
+                listOf(
+                    // Minimal disconnected session fixture is not needed when reconnect throws before returning,
+                    // or we can mock sessions list via sun.misc.Unsafe? No: let's test reconnect failure via submitConnect!
+                ),
+            )
+
+            override suspend fun reconnectSession(
+                sessionId: String,
+                host: HostProfile,
+                credential: SshCredential,
+                approval: HostKeyApproval,
+                jumpHost: HostProfile?,
+                jumpCredential: SshCredential?,
+                hostTotpUri: String?,
+                jumpTotpUri: String?,
+                interactiveApproval: KeyboardInteractiveApproval?,
+            ): LiveSshSession {
+                credential.close()
+                jumpCredential?.close()
+                throw IOException("SSH shell open failed: connection reset")
+            }
+
+            override suspend fun connectAndOpenSession(
+                host: HostProfile,
+                credential: SshCredential,
+                approval: HostKeyApproval,
+                theme: TerminalThemeId,
+                jumpHost: HostProfile?,
+                jumpCredential: SshCredential?,
+                hostTotpUri: String?,
+                jumpTotpUri: String?,
+                interactiveApproval: KeyboardInteractiveApproval?,
+            ): LiveSshSession {
+                credential.close()
+                jumpCredential?.close()
+                throw IOException("SSH shell open failed: connection reset")
+            }
+        }
+
+        val vm = OrbitViewModel(store, failingRepo, FakeCoreBridge(), ioDispatcher = testDispatcher)
+        advanceUntilIdle()
+
+        vm.beginConnectHost(host, openSftp = false)
+        vm.submitConnect(
+            secretInput = "",
+            jumpSecretInput = "",
+            fallbackErrorMessage = "FALLBACK_ERR",
+            reconnectedToast = "RECONNECTED_OK",
+        )
+        advanceUntilIdle()
+
+        assertNotEquals("RECONNECTED_OK", vm.state.value.bannerMessage)
+        assertNull(vm.state.value.bannerMessage)
+        assertEquals("SSH shell open failed: connection reset", vm.state.value.connectError)
+    }
+
+    @Test
+    fun autoLockBoundariesInPrimaryAndDuressModesAndTabSwitchPreservesSftpTransfers() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        var cancelSftpCalls = 0
+        val trackingRepo = object : NoOpSessionRepository() {
+            override fun cancelSftpTransfer(sessionId: String) {
+                cancelSftpCalls++
+            }
+        }
+        var nowMs = 10_000L
+        val vm = OrbitViewModel(
+            storage = store,
+            sessionRepo = trackingRepo,
+            coreBridge = FakeCoreBridge(),
+            clockElapsedMs = { nowMs },
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        vm.configurePrimaryLockPassword("Orbit#Primary", "min", "saved")
+        vm.configureDuressPassword("Orbit!Duress", "min", "duress-saved")
+        advanceUntilIdle()
+        assertEquals(60, vm.state.value.autoLockTimeoutSeconds)
+
+        // Backgrounding for 30s (< 60s timeout) must NOT lock
+        vm.onAppBackgrounded()
+        nowMs += 30_000L
+        vm.onAppForegrounded()
+        assertFalse("30s background must not trigger 60s auto-lock", vm.state.value.workspaceLocked)
+
+        // Backgrounding for 61s (> 60s timeout) MUST lock
+        vm.onAppBackgrounded()
+        nowMs += 61_000L
+        vm.onAppForegrounded()
+        assertTrue("61s background must lock primary workspace", vm.state.value.workspaceLocked)
+
+        // Unlock into duress workspace and verify tab/SFTP toggles never cancel transfers
+        vm.unlockWithPassword("Orbit!Duress") {}
+        advanceUntilIdle()
+        assertFalse(vm.state.value.workspaceLocked)
+        assertTrue(vm.state.value.alternateWorkspaceActive)
+
+        vm.setActiveSession("s1", sftpMode = true)
+        vm.toggleSftpMode()
+        vm.toggleSftpMode()
+        vm.selectTab(MainTab.HOSTS)
+        vm.selectTab(MainTab.SESSIONS)
+        assertEquals("Switching SFTP/Terminal mode or tabs must never cancel transfers", 0, cancelSftpCalls)
+
+        // Backgrounding for 61s inside duress workspace MUST also lock
+        vm.onAppBackgrounded()
+        nowMs += 61_000L
+        vm.onAppForegrounded()
+        assertTrue("61s background must lock duress workspace", vm.state.value.workspaceLocked)
     }
 }

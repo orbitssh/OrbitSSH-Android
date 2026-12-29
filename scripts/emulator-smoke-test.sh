@@ -34,7 +34,28 @@ for APK in "app/build/outputs/apk/debug/app-debug.apk" "app/build/outputs/apk/re
     echo "$CRASHES"
     exit 1
   fi
+
+  # Verify background -> lock/sleep -> wake -> foreground resume lifecycle stability
+  with_timeout 15 adb shell input keyevent 3
+  sleep 2
+  with_timeout 15 adb shell input keyevent 223 || true
+  sleep 1
+  with_timeout 15 adb shell input keyevent 224 || true
+  with_timeout 15 adb shell wm dismiss-keyguard || true
+  with_timeout 30 adb shell am start -n com.orbitssh.mobile/.MainActivity
+  sleep 3
+
+  RESUME_PID="$(with_timeout 15 adb shell pidof com.orbitssh.mobile | tr -d '\r')"
+  echo "Resumed PID: $RESUME_PID"
+  test -n "$RESUME_PID"
+
+  RESUME_CRASHES="$(with_timeout 15 adb logcat -d -b crash)"
+  if [[ -n "$RESUME_CRASHES" ]]; then
+    echo "Crash detected after background/lock resume for $APK:"
+    echo "$RESUME_CRASHES"
+    exit 1
+  fi
   with_timeout 15 adb shell am force-stop com.orbitssh.mobile || true
 done
 
-echo "=== Emulator cold-start smoke test passed for Debug & R8 Release APKs ==="
+echo "=== Emulator cold-start & background/lock-resume smoke test passed for Debug & R8 Release APKs ==="

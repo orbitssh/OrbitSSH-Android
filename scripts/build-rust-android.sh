@@ -33,7 +33,6 @@ fi
 echo "==> Generating Kotlin UniFFI bindings..."
 (cd "$RUST_DIR" && cargo run --release -p uniffi-bindgen -- generate \
   --library "$HOST_LIB" \
-  --config "$RUST_DIR/orbitssh-core/uniffi.toml" \
   --no-format \
   --language kotlin \
   --out-dir "$KT_OUT")

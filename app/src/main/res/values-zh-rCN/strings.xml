@@ -274,4 +274,9 @@
     <string name="duress_cloud_purge">销毁云端备份</string>
     <string name="duress_cloud_desc">预先签发硬件加密保护凭据；输入胁迫密码时无需登录令牌即可自动触发云端保护。</string>
     <string name="duress_cloud_saved">胁迫云端保护策略已更新</string>
+    <string name="cloud_err_duress_pending">存在待送达的胁迫云端保护凭据，完成投递前已阻止云同步</string>
+
+    <string name="sftp_legacy_overwrite_title">旧版 SFTP 服务器不支持原子替换</string>
+    <string name="sftp_legacy_overwrite_desc">远端不支持 posix-rename 原子重命名。是否先在同目录创建 .orbitssh.bak 完整备份，再原地覆盖 %1$s（不移除原路径）？</string>
+    <string name="sftp_legacy_overwrite_confirm">备份并覆盖</string>
 </resources>

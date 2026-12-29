@@ -345,8 +345,30 @@ open class OrbitCoreBridge {
         sftp.writeFileAtomic(path, content)
     }
 
+    open suspend fun writeFileSafe(
+        sftp: OrbitSftpSession,
+        path: String,
+        content: ByteArray,
+        allowLegacyOverwrite: Boolean = false,
+    ) {
+        sftp.writeFileSafe(path, content, allowLegacyOverwrite)
+    }
+
     open suspend fun beginUploadAtomic(sftp: OrbitSftpSession, remotePath: String): OrbitSftpUpload {
         return sftp.beginUploadAtomic(remotePath)
+    }
+
+    open suspend fun beginUpload(
+        sftp: OrbitSftpSession,
+        remotePath: String,
+        expectedBytes: Long?,
+        allowLegacyOverwrite: Boolean = false,
+    ): OrbitSftpUpload {
+        return sftp.beginUpload(
+            remotePath = remotePath,
+            expectedBytes = expectedBytes?.takeIf { it >= 0L }?.toULong(),
+            allowLegacyOverwrite = allowLegacyOverwrite,
+        )
     }
 
     open suspend fun beginDownload(sftp: OrbitSftpSession, remotePath: String): OrbitSftpDownload {

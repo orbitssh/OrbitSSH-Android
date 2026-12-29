@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::client::{
-    self, AuthResult, ChannelOpenHandle, Handle, KeyboardInteractiveAuthResponse, Msg, Session,
+    self, AuthResult, ChannelOpenHandle, DisconnectReason, Handle, KeyboardInteractiveAuthResponse,
+    Msg, Session,
 };
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelWriteHalf, Disconnect, MethodKind};
@@ -25,6 +26,7 @@ const MAX_KI_ROUNDS: usize = 6;
 const MAX_EXEC_OUTPUT_BYTES: usize = 128 * 1024;
 
 type RemoteForwardMap = Arc<Mutex<HashMap<u16, (String, u16)>>>;
+type TransportCloseHook = Arc<Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>>;
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SshConnectConfig {
@@ -111,6 +113,8 @@ struct OrbitClientHandler {
     last_decision: Arc<Mutex<Option<HostKeyDecision>>>,
     awaiting_user_verification: Arc<AtomicBool>,
     remote_forwards: RemoteForwardMap,
+    transport_connected: Arc<AtomicBool>,
+    transport_close_hook: TransportCloseHook,
 }
 
 struct VerificationPauseGuard(Arc<AtomicBool>);
@@ -190,6 +194,32 @@ impl client::Handler for OrbitClientHandler {
             }
         }
         Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        self.transport_connected.store(false, Ordering::SeqCst);
+        let desc = match &reason {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                if info.message.trim().is_empty() {
+                    "server disconnected".to_string()
+                } else {
+                    info.message.trim().to_string()
+                }
+            }
+            DisconnectReason::Error(err) => err.to_string(),
+        };
+        if let Ok(mut guard) = self.transport_close_hook.lock() {
+            if let Some(hook) = guard.take() {
+                hook(desc);
+            }
+        }
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(e) => Err(e),
+        }
     }
 }
 
@@ -365,6 +395,8 @@ where
     let last_decision = Arc::new(Mutex::new(None));
     let awaiting_user = Arc::new(AtomicBool::new(false));
     let remote_forwards: RemoteForwardMap = Arc::new(Mutex::new(HashMap::new()));
+    let transport_connected = Arc::new(AtomicBool::new(true));
+    let transport_close_hook: TransportCloseHook = Arc::new(Mutex::new(None));
     let handler = OrbitClientHandler {
         host: host.clone(),
         port: config.port,
@@ -372,6 +404,8 @@ where
         last_decision: last_decision.clone(),
         awaiting_user_verification: awaiting_user.clone(),
         remote_forwards: remote_forwards.clone(),
+        transport_connected: transport_connected.clone(),
+        transport_close_hook: transport_close_hook.clone(),
     };
     let russh_config = Arc::new(client::Config {
         inactivity_timeout: None,
@@ -553,6 +587,8 @@ where
         handle: Arc::new(AsyncMutex::new(Some(session))),
         channel_tx: Arc::new(AsyncMutex::new(None)),
         remote_forwards,
+        transport_connected,
+        transport_close_hook,
     }))
 }
 
@@ -862,6 +898,33 @@ pub struct OrbitSshSession {
     handle: Arc<AsyncMutex<Option<Handle<OrbitClientHandler>>>>,
     channel_tx: Arc<AsyncMutex<Option<ChannelWriteHalf<Msg>>>>,
     remote_forwards: RemoteForwardMap,
+    transport_connected: Arc<AtomicBool>,
+    transport_close_hook: TransportCloseHook,
+}
+
+#[uniffi::export]
+impl OrbitSshSession {
+    pub fn is_connected(&self) -> bool {
+        self.transport_connected.load(Ordering::SeqCst)
+    }
+
+    pub fn register_disconnect_listener(&self, listener: Arc<dyn TerminalOutputListener>) {
+        let fired = Arc::new(AtomicBool::new(false));
+        let listener_ref = listener.clone();
+        let fired_ref = fired.clone();
+        let hook: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |reason: String| {
+            if !fired_ref.swap(true, Ordering::SeqCst) {
+                listener_ref.on_closed(reason);
+            }
+        });
+        if !self.transport_connected.load(Ordering::SeqCst) {
+            hook("disconnected".to_string());
+            return;
+        }
+        if let Ok(mut guard) = self.transport_close_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -907,6 +970,16 @@ impl OrbitSshSession {
         let (mut read_half, write_half) = channel.split();
         *self.channel_tx.lock().await = Some(write_half);
         let tx_ref = self.channel_tx.clone();
+        let closed_once = Arc::new(AtomicBool::new(false));
+        let listener_for_hook = listener.clone();
+        let closed_for_hook = closed_once.clone();
+        if let Ok(mut guard) = self.transport_close_hook.lock() {
+            *guard = Some(Arc::new(move |reason: String| {
+                if !closed_for_hook.swap(true, Ordering::SeqCst) {
+                    listener_for_hook.on_closed(reason);
+                }
+            }));
+        }
 
         tokio::spawn(async move {
             let reason = loop {
@@ -927,7 +1000,9 @@ impl OrbitSshSession {
                 }
             };
             *tx_ref.lock().await = None;
-            listener.on_closed(reason);
+            if !closed_once.swap(true, Ordering::SeqCst) {
+                listener.on_closed(reason);
+            }
         });
 
         Ok(())
@@ -1249,6 +1324,10 @@ impl OrbitSshSession {
     }
 
     pub async fn disconnect(&self) {
+        self.transport_connected.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.transport_close_hook.lock() {
+            let _ = guard.take();
+        }
         if let Ok(mut map) = self.remote_forwards.lock() {
             map.clear();
         }

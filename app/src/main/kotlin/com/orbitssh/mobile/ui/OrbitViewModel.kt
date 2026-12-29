@@ -32,6 +32,7 @@ import com.orbitssh.core.model.TeamSharedHost
 import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.core.model.VaultSection
 import com.orbitssh.core.storage.AppLockVerifier
+import com.orbitssh.core.storage.InMemoryVaultStorage
 import com.orbitssh.core.storage.SqliteVaultStorage
 import com.orbitssh.core.storage.UnlockMatch
 import com.orbitssh.core.storage.VaultStorage
@@ -44,6 +45,7 @@ import com.orbitssh.mobile.cloud.OrbitCloudTransport
 import com.orbitssh.service.session.AndroidSessionRepository
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionRepository
+import com.orbitssh.service.session.SessionStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -117,6 +119,7 @@ data class CloudErrorMessages(
     val badMasterPassword: String,
     val conflict: String,
     val rateLimited: String,
+    val duressProtectionPending: String = "Pending duress cloud protection must complete before syncing",
 )
 
 data class OrbitUiState(
@@ -210,6 +213,16 @@ class OrbitViewModel(
 
     private var backgroundedAtElapsedMs: Long? = null
 
+    @Volatile
+    private var duressSessionActive: Boolean = false
+    private var duressDecoyStorage: VaultStorage = InMemoryVaultStorage()
+
+    private fun activeStorage(): VaultStorage =
+        if (duressSessionActive) duressDecoyStorage else storage
+
+    private fun isDuressIsolated(): Boolean =
+        duressSessionActive || _state.value.alternateWorkspaceActive
+
     init {
         viewModelScope.launch(ioDispatcher) {
             reloadFromStorage(initialLoad = true)
@@ -221,6 +234,35 @@ class OrbitViewModel(
     }
 
     private suspend fun reloadFromStorage(initialLoad: Boolean = false) {
+        if (duressSessionActive) {
+            val decoySnap = duressDecoyStorage.loadSnapshot()
+            _state.update { cur ->
+                cur.copy(
+                    vaultLoaded = true,
+                    alternateWorkspaceActive = true,
+                    hosts = decoySnap.hosts,
+                    knownHostPins = decoySnap.knownHostPins,
+                    keys = decoySnap.keys,
+                    passwords = decoySnap.passwords,
+                    snippets = decoySnap.snippets,
+                    forwards = decoySnap.forwards,
+                    hasPrimaryLockPassword = true,
+                    hasDuressPassword = false,
+                    biometricEnabled = false,
+                    cloudAccount = null,
+                    hasSavedCloudMasterPassword = false,
+                    duressCloudAction = DuressCloudAction.NONE,
+                    hasDuressCloudTicket = false,
+                    cloudHistoryVersions = emptyList(),
+                    cloudHistoryLoading = false,
+                    cloudBusy = false,
+                    cloudMfaChallenge = null,
+                    teams = emptyList(),
+                    teamSharedHosts = emptyList(),
+                )
+            }
+            return
+        }
         val snap = storage.loadSnapshot()
         _state.update { cur ->
             cur.copy(
@@ -280,12 +322,13 @@ class OrbitViewModel(
     }
 
     fun saveHost(host: HostProfile) {
+        val targetStorage = activeStorage()
         _state.update { s ->
             val exists = s.hosts.any { it.id == host.id }
             val next = if (exists) s.hosts.map { if (it.id == host.id) host else it } else listOf(host) + s.hosts
             s.copy(hosts = next)
         }
-        viewModelScope.launch { storage.upsertHost(host) }
+        viewModelScope.launch { targetStorage.upsertHost(host) }
     }
 
     fun saveHostWithTotp(
@@ -294,6 +337,7 @@ class OrbitViewModel(
         clearTotp: Boolean,
         invalidTotpMessage: String,
     ) {
+        val targetStorage = activeStorage()
         val trimmedTotp = rawTotpInput.trim()
         if (!clearTotp && trimmedTotp.isEmpty()) {
             saveHost(host)
@@ -301,9 +345,9 @@ class OrbitViewModel(
         }
         viewModelScope.launch {
             if (clearTotp) {
-                storage.clearHostTotpUri(host.id)
+                targetStorage.clearHostTotpUri(host.id)
                 val updated = host.copy(hasTotp = false)
-                storage.upsertHost(updated)
+                targetStorage.upsertHost(updated)
                 _state.update { s ->
                     val exists = s.hosts.any { it.id == updated.id }
                     val next = if (exists) s.hosts.map { if (it.id == updated.id) updated else it } else listOf(updated) + s.hosts
@@ -319,9 +363,9 @@ class OrbitViewModel(
             }
             val uriBytes = normalized.toByteArray(StandardCharsets.UTF_8)
             try {
-                storage.saveHostTotpUri(host.id, uriBytes)
+                targetStorage.saveHostTotpUri(host.id, uriBytes)
                 val updated = host.copy(hasTotp = true)
-                storage.upsertHost(updated)
+                targetStorage.upsertHost(updated)
                 _state.update { s ->
                     val exists = s.hosts.any { it.id == updated.id }
                     val next = if (exists) s.hosts.map { if (it.id == updated.id) updated else it } else listOf(updated) + s.hosts
@@ -338,8 +382,9 @@ class OrbitViewModel(
         onCodeReady: (code: String, secondsRemaining: Int) -> Unit,
         errorMessage: String,
     ) {
+        val targetStorage = activeStorage()
         viewModelScope.launch {
-            val uriBytes = storage.readHostTotpUriUtf8(hostId)
+            val uriBytes = targetStorage.readHostTotpUriUtf8(hostId)
             if (uriBytes == null) {
                 postBanner(errorMessage)
                 return@launch
@@ -361,6 +406,7 @@ class OrbitViewModel(
         importedFmt: (Int) -> String,
         emptyMessage: String,
     ) {
+        val targetStorage = activeStorage()
         val raw = configText.trim()
         if (raw.isEmpty()) {
             postBanner(emptyMessage)
@@ -398,7 +444,7 @@ class OrbitViewModel(
                     jumpHostId = jumpId,
                 )
             }
-            createdHosts.forEach { h -> storage.upsertHost(h) }
+            createdHosts.forEach { h -> targetStorage.upsertHost(h) }
             _state.update { s ->
                 s.copy(
                     hosts = createdHosts + s.hosts,
@@ -409,6 +455,7 @@ class OrbitViewModel(
     }
 
     fun deleteHost(hostId: String) {
+        val targetStorage = activeStorage()
         sessionRepo.sessions.value.filter { it.host.id == hostId }.forEach {
             sessionRepo.closeSession(it.id)
         }
@@ -419,7 +466,7 @@ class OrbitViewModel(
                 forwards = s.forwards.filterNot { it.hostId == hostId },
             )
         }
-        viewModelScope.launch { storage.deleteHost(hostId) }
+        viewModelScope.launch { targetStorage.deleteHost(hostId) }
     }
 
     fun createNewHost(
@@ -455,14 +502,16 @@ class OrbitViewModel(
     }
 
     fun pinHostKey(trustKey: String, algorithm: String, fingerprintSha256: String) {
+        val targetStorage = activeStorage()
         val pin = KnownHostPin(trustKey, algorithm, fingerprintSha256, System.currentTimeMillis())
         _state.update { s -> s.copy(knownHostPins = s.knownHostPins + (trustKey to pin)) }
-        viewModelScope.launch { storage.pinHostKey(pin) }
+        viewModelScope.launch { targetStorage.pinHostKey(pin) }
     }
 
     fun revokeHostPin(trustKey: String) {
+        val targetStorage = activeStorage()
         _state.update { s -> s.copy(knownHostPins = s.knownHostPins - trustKey) }
-        viewModelScope.launch { storage.deleteHostPin(trustKey) }
+        viewModelScope.launch { targetStorage.deleteHostPin(trustKey) }
     }
 
     // ---- Connection & Async TOFU Orchestration (Saved Hosts & Ephemeral Team Shared Hosts) ----
@@ -482,7 +531,7 @@ class OrbitViewModel(
     }
 
     fun beginConnectTeamHost(teamHost: TeamSharedHost, openSftp: Boolean) {
-        if (!teamHost.canConnectSsh) return
+        if (isDuressIsolated() || !teamHost.canConnectSsh) return
         _state.update {
             it.copy(
                 pendingTeamConnect = PendingTeamConnectRequest(teamHost, openSftp),
@@ -584,7 +633,7 @@ class OrbitViewModel(
     }
 
     private suspend fun readHostTotpStringOrNull(hostId: String): String? {
-        val bytes = storage.readHostTotpUriUtf8(hostId) ?: return null
+        val bytes = activeStorage().readHostTotpUriUtf8(hostId) ?: return null
         return try {
             String(bytes, StandardCharsets.UTF_8).takeIf { it.isNotBlank() }
         } finally {
@@ -597,6 +646,7 @@ class OrbitViewModel(
         jumpSecretInput: String,
         fallbackErrorMessage: String,
         allowEmptyInteractive: Boolean = false,
+        reconnectedToast: String? = null,
     ) {
         val req = _state.value.pendingConnect ?: return
         if (_state.value.connectBusy) return
@@ -604,23 +654,25 @@ class OrbitViewModel(
 
         val mainChars = secretInput.toCharArray()
         val jumpChars = jumpSecretInput.toCharArray()
+        val targetStorage = activeStorage()
 
         viewModelScope.launch {
             var mainCred: SshCredential? = null
             var jumpCred: SshCredential? = null
             try {
-                mainCred = resolveCredentialForHost(req.host, mainChars, allowEmptyInteractive)
+                mainCred = resolveCredentialForHost(targetStorage, req.host, mainChars, allowEmptyInteractive)
                 if (req.jumpHost != null) {
-                    jumpCred = resolveCredentialForHost(req.jumpHost, jumpChars, allowEmptyInteractive)
+                    jumpCred = resolveCredentialForHost(targetStorage, req.jumpHost, jumpChars, allowEmptyInteractive)
                 }
                 val hostTotp = readHostTotpStringOrNull(req.host.id)
                 val jumpTotp = req.jumpHost?.let { readHostTotpStringOrNull(it.id) }
                 val kiApproval = buildKeyboardInteractiveApproval()
 
                 val reconnectId = req.reconnectSessionId
-                val live = if (reconnectId != null && sessions.value.any { it.id == reconnectId }) {
+                val wasReconnect = reconnectId != null && sessions.value.any { it.id == reconnectId }
+                val live = if (wasReconnect) {
                     sessionRepo.reconnectSession(
-                        sessionId = reconnectId,
+                        sessionId = reconnectId!!,
                         host = req.host,
                         credential = mainCred,
                         approval = buildInteractiveTofuApproval(),
@@ -643,8 +695,11 @@ class OrbitViewModel(
                         interactiveApproval = kiApproval,
                     )
                 }
+                if (live.status != SessionStatus.CONNECTED) {
+                    throw IllegalStateException(live.closedReason ?: fallbackErrorMessage)
+                }
                 val now = System.currentTimeMillis()
-                storage.markHostConnected(req.host.id, now)
+                targetStorage.markHostConnected(req.host.id, now)
                 _state.update { s ->
                     s.copy(
                         hosts = s.hosts.map { if (it.id == req.host.id) it.copy(lastConnectedAt = now) else it },
@@ -654,6 +709,7 @@ class OrbitViewModel(
                         activeSessionId = live.id,
                         activeSessionSftpMode = req.openSftp,
                         currentTab = MainTab.SESSIONS,
+                        bannerMessage = if (wasReconnect && !reconnectedToast.isNullOrBlank()) reconnectedToast else s.bannerMessage,
                     )
                 }
             } catch (err: Throwable) {
@@ -704,18 +760,19 @@ class OrbitViewModel(
             return
         }
 
+        val targetStorage = activeStorage()
         _state.update { it.copy(reconnectingSessionId = sessionId) }
         viewModelScope.launch {
             var mainCred: SshCredential? = null
             var jumpCred: SshCredential? = null
             try {
-                mainCred = resolveCredentialForHost(latestHost, CharArray(0), allowEmptyInteractive = false)
+                mainCred = resolveCredentialForHost(targetStorage, latestHost, CharArray(0), allowEmptyInteractive = false)
                 if (jump != null) {
-                    jumpCred = resolveCredentialForHost(jump, CharArray(0), allowEmptyInteractive = false)
+                    jumpCred = resolveCredentialForHost(targetStorage, jump, CharArray(0), allowEmptyInteractive = false)
                 }
                 val hostTotp = readHostTotpStringOrNull(latestHost.id)
                 val jumpTotp = jump?.let { readHostTotpStringOrNull(it.id) }
-                sessionRepo.reconnectSession(
+                val updated = sessionRepo.reconnectSession(
                     sessionId = sessionId,
                     host = latestHost,
                     credential = mainCred,
@@ -726,8 +783,11 @@ class OrbitViewModel(
                     jumpTotpUri = jumpTotp,
                     interactiveApproval = buildKeyboardInteractiveApproval(),
                 )
+                if (updated.status != SessionStatus.CONNECTED) {
+                    throw IllegalStateException(updated.closedReason ?: fallbackErrorMessage)
+                }
                 val now = System.currentTimeMillis()
-                storage.markHostConnected(latestHost.id, now)
+                targetStorage.markHostConnected(latestHost.id, now)
                 _state.update { s ->
                     s.copy(
                         hosts = s.hosts.map { if (it.id == latestHost.id) it.copy(lastConnectedAt = now) else it },
@@ -761,6 +821,7 @@ class OrbitViewModel(
         errorMessages: CloudErrorMessages,
         fallbackErrorMessage: String,
     ) {
+        if (isDuressIsolated()) return
         val req = _state.value.pendingTeamConnect ?: return
         if (_state.value.connectBusy) return
         _state.update { it.copy(connectBusy = true, connectError = null) }
@@ -815,13 +876,14 @@ class OrbitViewModel(
     }
 
     private suspend fun resolveCredentialForHost(
+        targetStorage: VaultStorage,
         host: HostProfile,
         inputChars: CharArray,
         allowEmptyInteractive: Boolean = false,
     ): SshCredential {
         val keyId = host.authKeyId
         if (keyId != null) {
-            val pemBytes = storage.readPrivateKeyUtf8(keyId)
+            val pemBytes = targetStorage.readPrivateKeyUtf8(keyId)
                 ?: throw IllegalStateException("Saved SSH key not found")
             val passBytes = if (inputChars.isNotEmpty()) charsToUtf8Bytes(inputChars) else null
             return SshCredential.PrivateKey(pemBytes, passBytes)
@@ -831,7 +893,7 @@ class OrbitViewModel(
         }
         val pwdId = host.authPasswordId
         if (pwdId != null) {
-            val savedBytes = storage.readPasswordUtf8(pwdId)
+            val savedBytes = targetStorage.readPasswordUtf8(pwdId)
                 ?: throw IllegalStateException("Saved password not found")
             return SshCredential.Password(savedBytes)
         }
@@ -866,7 +928,7 @@ class OrbitViewModel(
         signedInToast: String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (isDuressIsolated() || _state.value.cloudBusy) return
         val pwChars = accountPassword.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
@@ -914,6 +976,7 @@ class OrbitViewModel(
         signedInToast: String,
         errors: CloudErrorMessages,
     ) {
+        if (isDuressIsolated()) return
         val mfa = _state.value.cloudMfaChallenge ?: return
         if (_state.value.cloudBusy) return
         _state.update { it.copy(cloudBusy = true) }
@@ -949,7 +1012,7 @@ class OrbitViewModel(
     }
 
     fun signOutOrbitCloud(signedOutToast: String) {
-        if (_state.value.cloudBusy) return
+        if (isDuressIsolated() || _state.value.cloudBusy) return
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
             runCatching { cloudEngine.signOut() }
@@ -976,7 +1039,7 @@ class OrbitViewModel(
         doneMessageFmt: (Int, Int) -> String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (isDuressIsolated() || _state.value.cloudBusy) return
         val masterChars = masterPasswordInput?.takeIf { it.isNotEmpty() }?.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
@@ -1012,7 +1075,7 @@ class OrbitViewModel(
         emptyTeamsToast: String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (isDuressIsolated() || _state.value.cloudBusy) return
         val pwChars = accountPasswordInput.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
@@ -1045,7 +1108,7 @@ class OrbitViewModel(
     }
 
     fun loadCloudVersionHistory(errors: CloudErrorMessages) {
-        if (_state.value.cloudHistoryLoading) return
+        if (isDuressIsolated() || _state.value.cloudHistoryLoading) return
         _state.update { it.copy(cloudHistoryLoading = true) }
         viewModelScope.launch {
             try {
@@ -1073,7 +1136,7 @@ class OrbitViewModel(
         restoredFmt: (Int) -> String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (isDuressIsolated() || _state.value.cloudBusy) return
         val masterChars = masterPasswordInput?.takeIf { it.isNotEmpty() }?.toCharArray()
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
@@ -1107,7 +1170,7 @@ class OrbitViewModel(
         savedToast: String,
         errors: CloudErrorMessages,
     ) {
-        if (_state.value.cloudBusy) return
+        if (isDuressIsolated() || _state.value.cloudBusy) return
         _state.update { it.copy(cloudBusy = true) }
         viewModelScope.launch {
             try {
@@ -1140,6 +1203,7 @@ class OrbitViewModel(
             OrbitCloudErrorCode.DECRYPT_FAILED -> msgs.badMasterPassword
             OrbitCloudErrorCode.CONFLICT_PRECONDITION -> msgs.conflict
             OrbitCloudErrorCode.RATE_LIMITED -> msgs.rateLimited
+            OrbitCloudErrorCode.DURESS_PROTECTION_PENDING -> msgs.duressProtectionPending
             OrbitCloudErrorCode.NETWORK_OR_SERVER -> oce.message
         }
     }
@@ -1181,8 +1245,12 @@ class OrbitViewModel(
 
     suspend fun loadSftp(sessionId: String, path: String?) = sessionRepo.openOrRefreshSftp(sessionId, path)
     suspend fun readSftpFile(sessionId: String, path: String) = sessionRepo.readSftpText(sessionId, path)
-    suspend fun saveSftpFile(sessionId: String, path: String, content: String) =
-        sessionRepo.saveSftpTextAtomic(sessionId, path, content)
+    suspend fun saveSftpFile(
+        sessionId: String,
+        path: String,
+        content: String,
+        allowLegacyOverwrite: Boolean = false,
+    ) = sessionRepo.saveSftpTextAtomic(sessionId, path, content, allowLegacyOverwrite)
     suspend fun createSftpDir(sessionId: String, parentPath: String, name: String) =
         sessionRepo.createSftpDir(sessionId, parentPath, name)
     suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String) =
@@ -1191,19 +1259,38 @@ class OrbitViewModel(
         sessionRepo.chmodSftpEntry(sessionId, path, octalMode)
     suspend fun deleteSftpEntry(sessionId: String, path: String) =
         sessionRepo.deleteSftpEntry(sessionId, path)
-    suspend fun uploadSftpStream(
+    fun startSftpUpload(
         sessionId: String,
         remoteDirPath: String,
         fileName: String,
         totalBytes: Long,
+        allowLegacyOverwrite: Boolean = false,
         openInput: () -> InputStream?,
-    ) = sessionRepo.uploadSftpStream(sessionId, remoteDirPath, fileName, totalBytes, openInput)
-    suspend fun downloadSftpStream(
+        onComplete: (Result<Unit>) -> Unit,
+    ) = sessionRepo.startSftpUpload(
+        sessionId = sessionId,
+        remoteDirPath = remoteDirPath,
+        fileName = fileName,
+        totalBytes = totalBytes,
+        allowLegacyOverwrite = allowLegacyOverwrite,
+        openInput = openInput,
+        onComplete = onComplete,
+    )
+    fun startSftpDownload(
         sessionId: String,
         remoteFilePath: String,
         fileName: String,
         openOutput: () -> OutputStream?,
-    ) = sessionRepo.downloadSftpStream(sessionId, remoteFilePath, fileName, openOutput)
+        onCleanupFailedOutput: () -> Unit = {},
+        onComplete: (Result<Unit>) -> Unit,
+    ) = sessionRepo.startSftpDownload(
+        sessionId = sessionId,
+        remoteFilePath = remoteFilePath,
+        fileName = fileName,
+        openOutput = openOutput,
+        onCleanupFailedOutput = onCleanupFailedOutput,
+        onComplete = onComplete,
+    )
     fun cancelSftpTransfer(sessionId: String) = sessionRepo.cancelSftpTransfer(sessionId)
     suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> =
         sessionRepo.probeServerStats(sessionId)
@@ -1226,6 +1313,7 @@ class OrbitViewModel(
         successMessage: String,
     ) {
         if (_state.value.generatingKey) return
+        val targetStorage = activeStorage()
         _state.update { it.copy(generatingKey = true) }
         viewModelScope.launch {
             runCatching {
@@ -1236,7 +1324,7 @@ class OrbitViewModel(
                     name = finalName,
                     comment = "android@orbitssh",
                 ).use { gen ->
-                    storage.saveKey(gen.metadata, gen.privateKeyUtf8)
+                    targetStorage.saveKey(gen.metadata, gen.privateKeyUtf8)
                     gen.metadata
                 }
             }.onSuccess { meta ->
@@ -1254,6 +1342,7 @@ class OrbitViewModel(
     }
 
     fun importPrivateKey(name: String, pemText: String, passphraseText: String, successMessage: String) {
+        val targetStorage = activeStorage()
         val pemChars = pemText.trim().toCharArray()
         val passChars = passphraseText.toCharArray()
         viewModelScope.launch {
@@ -1267,7 +1356,7 @@ class OrbitViewModel(
                     pemUtf8 = pemBytes,
                     passphraseUtf8 = passBytes,
                 )
-                storage.saveKey(meta, pemBytes)
+                targetStorage.saveKey(meta, pemBytes)
                 _state.update { s ->
                     s.copy(keys = listOf(meta) + s.keys, bannerMessage = successMessage)
                 }
@@ -1281,16 +1370,18 @@ class OrbitViewModel(
     }
 
     fun deleteKey(keyId: String) {
+        val targetStorage = activeStorage()
         _state.update { s ->
             s.copy(
                 keys = s.keys.filterNot { it.id == keyId },
                 hosts = s.hosts.map { if (it.authKeyId == keyId) it.copy(authKeyId = null) else it },
             )
         }
-        viewModelScope.launch { storage.deleteKey(keyId) }
+        viewModelScope.launch { targetStorage.deleteKey(keyId) }
     }
 
     fun savePasswordCredential(label: String, username: String, rawPassword: String, successMessage: String) {
+        val targetStorage = activeStorage()
         val chars = rawPassword.toCharArray()
         if (chars.isEmpty()) return
         viewModelScope.launch {
@@ -1303,7 +1394,7 @@ class OrbitViewModel(
                     username = username.trim(),
                     updatedAtEpochMs = System.currentTimeMillis(),
                 )
-                storage.savePassword(meta, bytes)
+                targetStorage.savePassword(meta, bytes)
                 _state.update { s ->
                     s.copy(passwords = listOf(meta) + s.passwords, bannerMessage = successMessage)
                 }
@@ -1314,16 +1405,18 @@ class OrbitViewModel(
     }
 
     fun deletePasswordCredential(passwordId: String) {
+        val targetStorage = activeStorage()
         _state.update { s ->
             s.copy(
                 passwords = s.passwords.filterNot { it.id == passwordId },
                 hosts = s.hosts.map { if (it.authPasswordId == passwordId) it.copy(authPasswordId = null) else it },
             )
         }
-        viewModelScope.launch { storage.deletePassword(passwordId) }
+        viewModelScope.launch { targetStorage.deletePassword(passwordId) }
     }
 
     fun addSnippet(title: String, category: String, command: String) {
+        val targetStorage = activeStorage()
         val cleanCmd = command.trim()
         if (cleanCmd.isEmpty()) return
         val item = SnippetItem(
@@ -1333,12 +1426,13 @@ class OrbitViewModel(
             command = cleanCmd,
         )
         _state.update { s -> s.copy(snippets = s.snippets + item) }
-        viewModelScope.launch { storage.upsertSnippet(item) }
+        viewModelScope.launch { targetStorage.upsertSnippet(item) }
     }
 
     fun deleteSnippet(snippetId: String) {
+        val targetStorage = activeStorage()
         _state.update { s -> s.copy(snippets = s.snippets.filterNot { it.id == snippetId }) }
-        viewModelScope.launch { storage.deleteSnippet(snippetId) }
+        viewModelScope.launch { targetStorage.deleteSnippet(snippetId) }
     }
 
     fun addLocalForwardRule(
@@ -1369,6 +1463,7 @@ class OrbitViewModel(
         remoteHost: String,
         remotePort: Int,
     ) {
+        val targetStorage = activeStorage()
         val normRemoteHost = if (type == PortForwardType.DYNAMIC) "127.0.0.1" else remoteHost.trim()
         val normRemotePort = if (type == PortForwardType.DYNAMIC) 1080 else remotePort
         if (!HostPolicy.isValidForward(type, bindHost, localPort, normRemoteHost, normRemotePort)) return
@@ -1383,13 +1478,14 @@ class OrbitViewModel(
             type = type,
         )
         _state.update { s -> s.copy(forwards = listOf(rule) + s.forwards) }
-        viewModelScope.launch { storage.upsertForward(rule) }
+        viewModelScope.launch { targetStorage.upsertForward(rule) }
     }
 
     fun deleteForwardRule(ruleId: String) {
+        val targetStorage = activeStorage()
         sessionRepo.stopLocalForward(ruleId)
         _state.update { s -> s.copy(forwards = s.forwards.filterNot { it.id == ruleId }) }
-        viewModelScope.launch { storage.deleteForward(ruleId) }
+        viewModelScope.launch { targetStorage.deleteForward(ruleId) }
     }
 
     fun toggleForward(
@@ -1434,6 +1530,7 @@ class OrbitViewModel(
     }
 
     fun setBiometricEnabled(enabled: Boolean, unavailableMessage: String, deviceCanAuthenticate: Boolean) {
+        if (isDuressIsolated()) return
         if (enabled && (!_state.value.hasPrimaryLockPassword || !deviceCanAuthenticate)) {
             postBanner(unavailableMessage)
             return
@@ -1443,6 +1540,7 @@ class OrbitViewModel(
     }
 
     fun configurePrimaryLockPassword(rawPassword: String, minCharsMessage: String, savedMessage: String) {
+        if (isDuressIsolated()) return
         val chars = rawPassword.toCharArray()
         if (chars.size < AppLockVerifier.MIN_PASSWORD_CHARS) {
             chars.fill('\u0000')
@@ -1464,6 +1562,7 @@ class OrbitViewModel(
     }
 
     fun disableAppLock(clearedMessage: String) {
+        if (isDuressIsolated()) return
         viewModelScope.launch {
             storage.clearAllLockPasswords()
             _state.update {
@@ -1480,6 +1579,7 @@ class OrbitViewModel(
     }
 
     fun configureDuressPassword(rawPassword: String, minCharsMessage: String, savedMessage: String) {
+        if (isDuressIsolated()) return
         val chars = rawPassword.toCharArray()
         if (chars.size < AppLockVerifier.MIN_PASSWORD_CHARS) {
             chars.fill('\u0000')
@@ -1501,6 +1601,7 @@ class OrbitViewModel(
     }
 
     fun removeDuressPassword(clearedMessage: String) {
+        if (isDuressIsolated()) return
         viewModelScope.launch {
             storage.clearDuressPassword()
             _state.update { it.copy(hasDuressPassword = false, bannerMessage = clearedMessage) }
@@ -1545,22 +1646,55 @@ class OrbitViewModel(
     }
 
     fun unlockWithPrimary() {
+        val wasDuress = duressSessionActive || _state.value.alternateWorkspaceActive
+        if (wasDuress) {
+            sessionRepo.disconnectAll()
+        }
+        duressSessionActive = false
+        duressDecoyStorage = InMemoryVaultStorage()
+        cloudEngine.setDuressIsolation(false)
         _state.update { it.copy(workspaceLocked = false, alternateWorkspaceActive = false) }
+        if (wasDuress) {
+            viewModelScope.launch {
+                reloadFromStorage()
+            }
+        }
     }
 
     fun enterDuressWorkspace() {
+        duressSessionActive = true
+        duressDecoyStorage = InMemoryVaultStorage()
+        cloudEngine.setDuressIsolation(true)
         sessionRepo.disconnectAll()
         cloudEngine.clearUnlockedTeams()
         _state.update {
             it.copy(
                 workspaceLocked = false,
                 alternateWorkspaceActive = true,
+                hosts = emptyList(),
+                knownHostPins = emptyMap(),
+                keys = emptyList(),
+                passwords = emptyList(),
+                snippets = SqliteVaultStorage.defaultSnippets(),
+                forwards = emptyList(),
+                hasPrimaryLockPassword = true,
+                hasDuressPassword = false,
+                biometricEnabled = false,
+                cloudAccount = null,
+                hasSavedCloudMasterPassword = false,
+                duressCloudAction = DuressCloudAction.NONE,
+                hasDuressCloudTicket = false,
+                cloudHistoryVersions = emptyList(),
+                cloudHistoryLoading = false,
+                cloudBusy = false,
+                cloudMfaChallenge = null,
+                teams = emptyList(),
+                teamSharedHosts = emptyList(),
                 activeSessionId = null,
                 activeSessionSftpMode = false,
                 reconnectingSessionId = null,
                 pendingConnect = null,
                 pendingTeamConnect = null,
-                teamSharedHosts = emptyList(),
                 tofuPrompt = null,
                 interactivePrompt = null,
                 keyChangedAlert = null,
@@ -1581,7 +1715,8 @@ class OrbitViewModel(
             autoLockTimeoutSeconds = s.autoLockTimeoutSeconds,
             sftpShowHiddenFiles = s.sftpShowHiddenFiles,
         )
-        viewModelScope.launch { storage.savePreferences(prefs) }
+        val targetStorage = activeStorage()
+        viewModelScope.launch { targetStorage.savePreferences(prefs) }
     }
 
     companion object {

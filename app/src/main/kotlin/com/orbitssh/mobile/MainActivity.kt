@@ -72,6 +72,7 @@ import com.orbitssh.mobile.ui.screens.TofuFingerprintDialog
 import com.orbitssh.mobile.ui.screens.VaultScreen
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
 import com.orbitssh.mobile.ui.theme.OrbitMidnightTheme
+import com.orbitssh.service.session.SessionStatus
 
 class MainActivity : FragmentActivity() {
 
@@ -170,6 +171,7 @@ private fun OrbitAndroidApp(
         badMasterPassword = stringResource(R.string.cloud_err_master_pwd),
         conflict = stringResource(R.string.cloud_err_conflict),
         rateLimited = stringResource(R.string.cloud_err_rate_limit),
+        duressProtectionPending = stringResource(R.string.cloud_err_duress_pending),
     )
 
     val ensureNotifPerm: () -> Unit = {
@@ -229,7 +231,12 @@ private fun OrbitAndroidApp(
         return
     }
 
-    val connectedHostIds = remember(sessions) { sessions.map { it.host.id }.toSet() }
+    val connectedHostIds = remember(sessions) {
+        sessions
+            .filter { it.status == SessionStatus.CONNECTED }
+            .map { it.host.id }
+            .toSet()
+    }
 
     Scaffold(
         modifier = Modifier
@@ -289,17 +296,21 @@ private fun OrbitAndroidApp(
                     onAddHost = { showNewHostDialog = true },
                     onImportSshConfig = { showImportSshConfigDialog = true },
                     onQuickCloudClick = {
-                        if (state.cloudAccount != null && state.hasSavedCloudMasterPassword) {
-                            viewModel.syncOrbitCloudNow(
-                                masterPasswordInput = null,
-                                rememberMasterPassword = false,
-                                doneMessageFmt = { h, k ->
-                                    cloudSyncDoneTemplate
-                                        .replace("999991", h.toString())
-                                        .replace("999992", k.toString())
-                                },
-                                errors = cloudErrorMessages,
-                            )
+                        if (!state.alternateWorkspaceActive) {
+                            if (state.cloudAccount != null && state.hasSavedCloudMasterPassword) {
+                                viewModel.syncOrbitCloudNow(
+                                    masterPasswordInput = null,
+                                    rememberMasterPassword = false,
+                                    doneMessageFmt = { h, k ->
+                                        cloudSyncDoneTemplate
+                                            .replace("999991", h.toString())
+                                            .replace("999992", k.toString())
+                                    },
+                                    errors = cloudErrorMessages,
+                                )
+                            } else {
+                                viewModel.selectTab(MainTab.SETTINGS)
+                            }
                         } else {
                             viewModel.selectTab(MainTab.SETTINGS)
                         }
@@ -354,8 +365,8 @@ private fun OrbitAndroidApp(
                     onRenameSftpEntry = viewModel::renameSftpEntry,
                     onChmodSftpEntry = viewModel::chmodSftpEntry,
                     onDeleteSftpEntry = viewModel::deleteSftpEntry,
-                    onUploadSftpStream = viewModel::uploadSftpStream,
-                    onDownloadSftpStream = viewModel::downloadSftpStream,
+                    onStartSftpUpload = viewModel::startSftpUpload,
+                    onStartSftpDownload = viewModel::startSftpDownload,
                     onCancelSftpTransfer = viewModel::cancelSftpTransfer,
                     onBannerMessage = viewModel::postBanner,
                 )
@@ -552,7 +563,13 @@ private fun OrbitAndroidApp(
             error = state.connectError,
             onDismiss = viewModel::dismissConnectDialog,
             onSubmit = { secret, jumpSecret, allowEmptyInteractive ->
-                viewModel.submitConnect(secret, jumpSecret, connectFailedText, allowEmptyInteractive)
+                viewModel.submitConnect(
+                    secretInput = secret,
+                    jumpSecretInput = jumpSecret,
+                    fallbackErrorMessage = connectFailedText,
+                    allowEmptyInteractive = allowEmptyInteractive,
+                    reconnectedToast = sessionReconnectedToast,
+                )
             },
         )
     }

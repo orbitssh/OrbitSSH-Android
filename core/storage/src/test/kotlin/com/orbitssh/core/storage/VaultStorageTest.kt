@@ -5,6 +5,7 @@ import com.orbitssh.core.model.HostGroup
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.KeychainKey
 import com.orbitssh.core.model.KnownHostPin
+import com.orbitssh.core.model.OrbitCloudAccountState
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -103,5 +104,33 @@ class VaultStorageTest {
 
         store.clearDuressCloudTicket()
         assertFalse(store.loadSnapshot().hasDuressCloudTicket)
+    }
+
+    @Test
+    fun casRejectsStaleCloudApplyWhenLocalVaultMutatedConcurrently() = runTest {
+        val store = InMemoryVaultStorage()
+        store.upsertHost(HostProfile("h1", "Original", "10.0.0.1", 22, "root"))
+        val snapBeforeSync = store.loadSnapshot()
+        val staleRev = snapBeforeSync.mutationRevision
+
+        // Concurrent user mutation occurs while network sync is in-flight
+        store.upsertHost(HostProfile("h2", "Added During Sync", "10.0.0.2", 22, "ops"))
+
+        val account = OrbitCloudAccountState("u1", "ops@orbitssh.com", true, "dev1", 1000L, "\"etag-1\"", 2)
+        val applied = store.applyMergedCloudVault(
+            expectedMutationRevision = staleRev,
+            hosts = listOf(HostProfile("h1", "Original", "10.0.0.1", 22, "root")),
+            keys = emptyList(),
+            passwords = emptyList(),
+            snippets = SqliteVaultStorage.defaultSnippets(),
+            forwards = emptyList(),
+            pins = emptyList(),
+            updatedAccount = account,
+            newBaselineJsonUtf8 = "{\"version\":2}".encodeToByteArray(),
+        )
+
+        assertFalse("Stale CAS revision must not overwrite concurrent local mutations", applied)
+        val after = store.loadSnapshot()
+        assertEquals(setOf("h1", "h2"), after.hosts.map { it.id }.toSet())
     }
 }

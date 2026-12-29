@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -483,4 +484,135 @@ async fn end_to_end_tofu_mfa_totp_shell_jump_forwards_socks5_and_stats() {
 
     jumped_session.disconnect().await;
     bastion_session.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_to_end_abrupt_tcp_disconnect_marks_session_offline_and_notifies_listener_once() {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(10)),
+        keys: vec![host_key],
+        ..Default::default()
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let proto = TestServerHandler {
+        expected_user: "ops".to_string(),
+        expected_password: "pw".to_string(),
+        allowed_pubkey_fp: None,
+        require_ki_totp: false,
+        shell_channels: HashSet::new(),
+    };
+
+    tokio::spawn(async move {
+        if let Ok((socket, _)) = listener.accept().await {
+            if let Ok(session) = server::run_stream(config, socket, proto).await {
+                let _ = session.await;
+            }
+        }
+    });
+
+    // Front the sshd with a killable TCP relay so dropping the relay sockets
+    // immediately terminates the OS TCP connection (unlike dropping russh's
+    // detached RunningSession handle).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy_listener.local_addr().unwrap().port();
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        if let Ok((mut inbound, _)) = proxy_listener.accept().await {
+            if let Ok(mut outbound) = TcpStream::connect(("127.0.0.1", backend_port)).await {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = kill_rx => {
+                        let _ = inbound.shutdown().await;
+                        let _ = outbound.shutdown().await;
+                    }
+                }
+            }
+        }
+    });
+
+    struct CloseTrackingOutput {
+        closed_count: Arc<AtomicUsize>,
+        closed_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl TerminalOutputListener for CloseTrackingOutput {
+        fn on_output(&self, _data: Vec<u8>) {}
+
+        fn on_closed(&self, _reason: String) {
+            self.closed_count.fetch_add(1, Ordering::SeqCst);
+            self.closed_notify.notify_waiters();
+        }
+    }
+
+    let client = OrbitSshClient::new();
+    let session = client
+        .connect(
+            SshConnectConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "ops".into(),
+                timeout_secs: 5,
+                keepalive_interval_secs: 15,
+                totp_uri: None,
+            },
+            SshAuthMethod::Password {
+                password_utf8: b"pw".to_vec(),
+            },
+            Arc::new(TestVerifier {
+                decision: HostKeyDecision::Accept,
+                delay: Duration::ZERO,
+                seen_fp: Arc::new(Mutex::new(None)),
+            }),
+            None,
+        )
+        .await
+        .expect("should connect to local test sshd");
+
+    assert!(session.is_connected(), "session should report connected after handshake");
+
+    let closed_count = Arc::new(AtomicUsize::new(0));
+    let closed_notify = Arc::new(tokio::sync::Notify::new());
+    session
+        .open_shell(
+            80,
+            24,
+            Arc::new(CloseTrackingOutput {
+                closed_count: closed_count.clone(),
+                closed_notify: closed_notify.clone(),
+            }),
+        )
+        .await
+        .expect("open_shell should succeed");
+
+    // Simulate abrupt network drop / TCP reset by dropping the server session future & socket.
+    let _ = kill_tx.send(());
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), closed_notify.notified())
+            .await
+            .is_ok(),
+        "abrupt TCP disconnect must trigger on_closed notification"
+    );
+
+    // Give transport_connected atomic a brief window to reflect disconnect if listener fired from channel EOF first.
+    for _ in 0..20 {
+        if !session.is_connected() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        !session.is_connected(),
+        "session.is_connected() must become false after abrupt TCP disconnect"
+    );
+    assert_eq!(
+        closed_count.load(Ordering::SeqCst),
+        1,
+        "on_closed listener must fire exactly once"
+    );
 }

@@ -76,6 +76,38 @@ pub fn atomic_temp_path(target_path: &str) -> Result<String, OrbitCoreError> {
     sibling_hidden_path(target_path, "partial")
 }
 
+pub fn deterministic_backup_path(target_path: &str) -> Result<String, OrbitCoreError> {
+    if !validate_remote_path(target_path) {
+        return Err(OrbitCoreError::InvalidInput {
+            detail: "Invalid remote path".to_string(),
+        });
+    }
+    let trimmed = target_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(OrbitCoreError::InvalidInput {
+            detail: "Target path cannot be root".to_string(),
+        });
+    }
+    let (parent, name) = match trimmed.rsplit_once('/') {
+        Some(("", n)) => ("/", n),
+        Some((p, n)) => (p, n),
+        None => (".", trimmed),
+    };
+    if !is_safe_filename(name) {
+        return Err(OrbitCoreError::InvalidInput {
+            detail: "Unsafe target filename".to_string(),
+        });
+    }
+    let bak_name = format!(".{name}.orbitssh.bak");
+    if parent == "/" {
+        Ok(format!("/{bak_name}"))
+    } else if parent == "." {
+        Ok(bak_name)
+    } else {
+        Ok(format!("{parent}/{bak_name}"))
+    }
+}
+
 fn join_child_path(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
@@ -108,12 +140,78 @@ fn validate_non_root_target(path: &str) -> Result<String, OrbitCoreError> {
     Ok(normalized.to_string())
 }
 
+async fn copy_remote_file_verified(
+    session: &SftpSession,
+    src_path: &str,
+    dst_path: &str,
+    perms: Option<u32>,
+    expected_bytes: Option<u64>,
+) -> Result<u64, OrbitCoreError> {
+    let mut src = session
+        .open(src_path.to_string())
+        .await
+        .map_err(|e| OrbitCoreError::Sftp {
+            detail: e.to_string(),
+        })?;
+    let attrs = FileAttributes {
+        permissions: perms,
+        ..Default::default()
+    };
+    let mut dst = session
+        .open_with_flags_and_attributes(
+            dst_path.to_string(),
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            attrs,
+        )
+        .await
+        .map_err(|e| OrbitCoreError::Sftp {
+            detail: e.to_string(),
+        })?;
+
+    let mut copied = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut buf).await.map_err(|e| OrbitCoreError::Sftp {
+            detail: e.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })?;
+        copied = copied.saturating_add(n as u64);
+    }
+    let _ = dst.sync_all().await;
+    dst.flush().await.map_err(|e| OrbitCoreError::Sftp {
+        detail: e.to_string(),
+    })?;
+    dst.shutdown().await.map_err(|e| OrbitCoreError::Sftp {
+        detail: e.to_string(),
+    })?;
+    let _ = src.shutdown().await;
+
+    if let Some(exp) = expected_bytes {
+        if copied != exp {
+            return Err(OrbitCoreError::Sftp {
+                detail: format!("Remote copy byte count mismatch: expected {exp}, copied {copied}"),
+            });
+        }
+    }
+    Ok(copied)
+}
+
 async fn finalize_atomic_replacement(
     session: &SftpSession,
     temp_path: String,
     target_path: String,
     had_existing_target: bool,
     existing_perms: Option<u32>,
+    existing_size: Option<u64>,
+    uploaded_bytes: u64,
+    allow_legacy_overwrite: bool,
 ) -> Result<(), OrbitCoreError> {
     if let Some(perms) = existing_perms {
         let _ = session
@@ -127,14 +225,14 @@ async fn finalize_atomic_replacement(
             .await;
     }
 
-    // Primary path: atomic POSIX rename (`posix-rename@openssh.com` v1)
+    // 1. Primary path: true kernel-atomic POSIX rename (`posix-rename@openssh.com` v1)
     match session
         .posix_rename(temp_path.clone(), target_path.clone())
         .await
     {
         Ok(true) => return Ok(()),
         Ok(false) => {
-            // Server does not advertise `posix-rename@openssh.com`; fall back below.
+            // Server does not advertise `posix-rename@openssh.com`; handle below.
         }
         Err(e) => {
             let _ = session.remove_file(temp_path).await;
@@ -144,45 +242,88 @@ async fn finalize_atomic_replacement(
         }
     }
 
-    // Fallback for legacy SFTP v3 servers without `posix-rename@openssh.com`
-    if session
-        .rename(temp_path.clone(), target_path.clone())
-        .await
-        .is_ok()
-    {
-        return Ok(());
-    }
-
-    if had_existing_target {
-        let backup_path = sibling_hidden_path(&target_path, "bak")?;
-        if let Err(e) = session
-            .rename(target_path.clone(), backup_path.clone())
+    // 2. Brand-new file (no existing target): single-step `SSH_FXP_RENAME` is safe
+    if !had_existing_target {
+        if session
+            .rename(temp_path.clone(), target_path.clone())
             .await
+            .is_ok()
         {
+            return Ok(());
+        }
+        // Double-check whether a concurrent file appeared at `target_path`
+        if session.metadata(target_path.clone()).await.is_err() {
             let _ = session.remove_file(temp_path).await;
             return Err(OrbitCoreError::Sftp {
-                detail: e.to_string(),
+                detail: "Failed to rename uploaded file into destination path".to_string(),
             });
         }
-        match session.rename(temp_path.clone(), target_path.clone()).await {
-            Ok(()) => {
-                let _ = session.remove_file(backup_path).await;
-                return Ok(());
-            }
-            Err(e) => {
-                let _ = session.rename(backup_path, target_path).await;
-                let _ = session.remove_file(temp_path).await;
+    }
+
+    // 3. Existing target on legacy SFTP v3 without `posix-rename@openssh.com`:
+    //    Fail closed by default so atomic writes NEVER silently degrade!
+    if !allow_legacy_overwrite {
+        let _ = session.remove_file(temp_path).await;
+        return Err(OrbitCoreError::SftpNonAtomicUnsupported);
+    }
+
+    // 4. User-confirmed legacy overwrite:
+    //    NEVER move or unlink `target_path`! Create a verified deterministic sibling
+    //    backup `.<name>.orbitssh.bak` first, then overwrite `target_path` in-place
+    //    (keeping its path, inode, and ownership intact even if disconnected mid-write),
+    //    verify remote length, and remove backup + temp only after full completion.
+    let backup_path = deterministic_backup_path(&target_path)?;
+    let _ = session.remove_file(backup_path.clone()).await;
+
+    let hardlinked = matches!(
+        session
+            .hardlink(target_path.clone(), backup_path.clone())
+            .await,
+        Ok(true)
+    );
+    if !hardlinked {
+        if let Err(e) = copy_remote_file_verified(
+            session,
+            &target_path,
+            &backup_path,
+            existing_perms,
+            existing_size,
+        )
+        .await
+        {
+            let _ = session.remove_file(backup_path).await;
+            let _ = session.remove_file(temp_path).await;
+            return Err(e);
+        }
+    }
+
+    // Copy already-uploaded `temp_path` into `target_path` in-place without ever unlinking `target_path`.
+    // Note: if the connection drops mid-write here, we intentionally leave BOTH `backup_path`
+    // (complete original file) and `target_path` (at its original path) intact for safe recovery.
+    copy_remote_file_verified(
+        session,
+        &temp_path,
+        &target_path,
+        existing_perms,
+        Some(uploaded_bytes),
+    )
+    .await?;
+
+    if let Ok(meta) = session.metadata(target_path.clone()).await {
+        if let Some(sz) = meta.size {
+            if sz != uploaded_bytes {
                 return Err(OrbitCoreError::Sftp {
-                    detail: e.to_string(),
+                    detail: format!(
+                        "Remote size verification failed after overwrite: expected {uploaded_bytes}, got {sz}"
+                    ),
                 });
             }
         }
     }
 
     let _ = session.remove_file(temp_path).await;
-    Err(OrbitCoreError::Sftp {
-        detail: "Failed to replace remote target file".to_string(),
-    })
+    let _ = session.remove_file(backup_path).await;
+    Ok(())
 }
 
 struct UploadState {
@@ -198,6 +339,9 @@ pub struct OrbitSftpUpload {
     temp_path: String,
     had_existing_target: bool,
     existing_perms: Option<u32>,
+    existing_size: Option<u64>,
+    expected_bytes: Option<u64>,
+    allow_legacy_overwrite: bool,
     state: Mutex<UploadState>,
 }
 
@@ -205,34 +349,54 @@ pub struct OrbitSftpUpload {
 impl OrbitSftpUpload {
     pub async fn write_chunk(&self, chunk: Vec<u8>) -> Result<u64, OrbitCoreError> {
         let mut guard = self.state.lock().await;
-        if guard.finished {
+        if guard.finished || guard.file.is_none() {
             return Err(OrbitCoreError::Closed);
         }
-        let Some(file) = guard.file.as_mut() else {
-            return Err(OrbitCoreError::Closed);
-        };
         if !chunk.is_empty() {
+            let next_written = guard.bytes_written.saturating_add(chunk.len() as u64);
+            if let Some(exp) = self.expected_bytes {
+                if next_written > exp {
+                    return Err(OrbitCoreError::Sftp {
+                        detail: format!("Upload exceeded expected size of {exp} bytes"),
+                    });
+                }
+            }
+            let file = guard.file.as_mut().ok_or(OrbitCoreError::Closed)?;
             file.write_all(&chunk)
                 .await
                 .map_err(|e| OrbitCoreError::Sftp {
                     detail: e.to_string(),
                 })?;
-            guard.bytes_written = guard.bytes_written.saturating_add(chunk.len() as u64);
+            guard.bytes_written = next_written;
         }
         Ok(guard.bytes_written)
     }
 
     pub async fn finish(&self) -> Result<(), OrbitCoreError> {
-        let mut file = {
+        let (mut file, bytes_written) = {
             let mut guard = self.state.lock().await;
             if guard.finished {
                 return Err(OrbitCoreError::Closed);
             }
             guard.finished = true;
-            guard.file.take().ok_or(OrbitCoreError::Closed)?
+            let f = guard.file.take().ok_or(OrbitCoreError::Closed)?;
+            (f, guard.bytes_written)
         };
 
+        if let Some(expected) = self.expected_bytes {
+            if bytes_written != expected {
+                let _ = file.shutdown().await;
+                let _ = self.session.remove_file(self.temp_path.clone()).await;
+                return Err(OrbitCoreError::Sftp {
+                    detail: format!(
+                        "Incomplete upload: expected {expected} bytes, wrote {bytes_written} bytes"
+                    ),
+                });
+            }
+        }
+
         let flush_res = async {
+            let _ = file.sync_all().await;
             file.flush().await?;
             file.shutdown().await?;
             Ok::<(), std::io::Error>(())
@@ -252,6 +416,9 @@ impl OrbitSftpUpload {
             self.target_path.clone(),
             self.had_existing_target,
             self.existing_perms,
+            self.existing_size,
+            bytes_written,
+            self.allow_legacy_overwrite,
         )
         .await
     }
@@ -273,10 +440,16 @@ impl OrbitSftpUpload {
     }
 }
 
+struct DownloadState {
+    file: Option<File>,
+    bytes_read: u64,
+    eof_verified: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct OrbitSftpDownload {
     total_bytes: u64,
-    file: Mutex<Option<File>>,
+    state: Mutex<DownloadState>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -286,9 +459,13 @@ impl OrbitSftpDownload {
     }
 
     pub async fn read_chunk(&self, max_bytes: u32) -> Result<Vec<u8>, OrbitCoreError> {
-        let mut guard = self.file.lock().await;
-        let Some(file) = guard.as_mut() else {
-            return Ok(Vec::new());
+        let mut guard = self.state.lock().await;
+        let Some(file) = guard.file.as_mut() else {
+            return if guard.eof_verified {
+                Ok(Vec::new())
+            } else {
+                Err(OrbitCoreError::Closed)
+            };
         };
         let cap = (max_bytes as usize).clamp(4096, 256 * 1024);
         let mut buf = vec![0u8; cap];
@@ -297,14 +474,49 @@ impl OrbitSftpDownload {
         })?;
         buf.truncate(n);
         if n == 0 {
-            *guard = None;
+            guard.file = None;
+            if guard.bytes_read != self.total_bytes {
+                return Err(OrbitCoreError::Sftp {
+                    detail: format!(
+                        "Truncated SFTP download: expected {} bytes, received {} bytes",
+                        self.total_bytes, guard.bytes_read
+                    ),
+                });
+            }
+            guard.eof_verified = true;
+            return Ok(Vec::new());
         }
+        let next_total = guard.bytes_read.saturating_add(n as u64);
+        if next_total > self.total_bytes {
+            guard.file = None;
+            return Err(OrbitCoreError::Sftp {
+                detail: format!(
+                    "Remote file size changed during download (expected {} bytes, read >={} bytes)",
+                    self.total_bytes, next_total
+                ),
+            });
+        }
+        guard.bytes_read = next_total;
         Ok(buf)
     }
 
+    pub async fn finish_verified(&self) -> Result<u64, OrbitCoreError> {
+        let mut guard = self.state.lock().await;
+        guard.file = None;
+        if !guard.eof_verified || guard.bytes_read != self.total_bytes {
+            return Err(OrbitCoreError::Sftp {
+                detail: format!(
+                    "Incomplete SFTP download: expected {} bytes, verified {} bytes",
+                    self.total_bytes, guard.bytes_read
+                ),
+            });
+        }
+        Ok(guard.bytes_read)
+    }
+
     pub async fn close_stream(&self) -> Result<(), OrbitCoreError> {
-        let mut guard = self.file.lock().await;
-        *guard = None;
+        let mut guard = self.state.lock().await;
+        guard.file = None;
         Ok(())
     }
 }
@@ -488,14 +700,30 @@ impl OrbitSftpSession {
     }
 
     /// Writes `content` to a sibling `.partial` file, preserves existing file permissions when
-    /// available, and atomically replaces `path` via `posix-rename@openssh.com` (falling back to
-    /// safe backup-swap rename on legacy SFTP v3 servers that lack `posix-rename`).
+    /// available, and atomically replaces `path` via `posix-rename@openssh.com` (failing closed
+    /// with `SftpNonAtomicUnsupported` if overwriting an existing file on a legacy server without
+    /// `posix-rename`).
     pub async fn write_file_atomic(
         &self,
         path: String,
         content: Vec<u8>,
     ) -> Result<(), OrbitCoreError> {
-        let upload = self.begin_upload_atomic(path).await?;
+        self.write_file_safe(path, content, false).await
+    }
+
+    /// Writes `content` safely; when `allow_legacy_overwrite` is `true`, legacy SFTP v3 servers
+    /// lacking `posix-rename` create a verified deterministic `.<name>.orbitssh.bak` backup and
+    /// overwrite `path` in-place without ever unlinking or moving `path`.
+    pub async fn write_file_safe(
+        &self,
+        path: String,
+        content: Vec<u8>,
+        allow_legacy_overwrite: bool,
+    ) -> Result<(), OrbitCoreError> {
+        let expected = Some(content.len() as u64);
+        let upload = self
+            .begin_upload(path, expected, allow_legacy_overwrite)
+            .await?;
         if let Err(e) = upload.write_chunk(content).await {
             let _ = upload.abort().await;
             return Err(e);
@@ -508,12 +736,23 @@ impl OrbitSftpSession {
         &self,
         remote_path: String,
     ) -> Result<Arc<OrbitSftpUpload>, OrbitCoreError> {
+        self.begin_upload(remote_path, None, false).await
+    }
+
+    /// Opens a length-verified streaming upload handle with explicit legacy overwrite policy.
+    pub async fn begin_upload(
+        &self,
+        remote_path: String,
+        expected_bytes: Option<u64>,
+        allow_legacy_overwrite: bool,
+    ) -> Result<Arc<OrbitSftpUpload>, OrbitCoreError> {
         let temp_path = atomic_temp_path(&remote_path)?;
         let existing_meta = self.session.metadata(remote_path.clone()).await.ok();
         let existing_perms = existing_meta
             .as_ref()
             .and_then(|m| m.permissions)
             .map(|p| p & 0o7777);
+        let existing_size = existing_meta.as_ref().and_then(|m| m.size);
 
         let initial_attrs = FileAttributes {
             permissions: existing_perms,
@@ -538,6 +777,9 @@ impl OrbitSftpSession {
             temp_path,
             had_existing_target: existing_meta.is_some(),
             existing_perms,
+            existing_size,
+            expected_bytes,
+            allow_legacy_overwrite,
             state: Mutex::new(UploadState {
                 file: Some(file),
                 bytes_written: 0,
@@ -546,7 +788,7 @@ impl OrbitSftpSession {
         }))
     }
 
-    /// Opens a streaming download handle for `remote_path` with upfront `total_bytes`.
+    /// Opens a streaming download handle for `remote_path` with mandatory exact `total_bytes`.
     pub async fn begin_download(
         &self,
         remote_path: String,
@@ -564,6 +806,9 @@ impl OrbitSftpSession {
                 detail: "Cannot download a directory as a single file".to_string(),
             });
         }
+        let total_bytes = meta.size.ok_or_else(|| OrbitCoreError::Sftp {
+            detail: "Remote SFTP server did not report file byte size".to_string(),
+        })?;
         let file = self
             .session
             .open(target)
@@ -572,8 +817,12 @@ impl OrbitSftpSession {
                 detail: e.to_string(),
             })?;
         Ok(Arc::new(OrbitSftpDownload {
-            total_bytes: meta.size.unwrap_or(0),
-            file: Mutex::new(Some(file)),
+            total_bytes,
+            state: Mutex::new(DownloadState {
+                file: Some(file),
+                bytes_read: 0,
+                eof_verified: false,
+            }),
         }))
     }
 
@@ -701,6 +950,8 @@ mod tests {
         files: HashMap<String, (Vec<u8>, u32)>,
         handles: HashMap<Vec<u8>, String>,
         posix_rename_calls: usize,
+        drop_on_write_to_path: Option<String>,
+        truncate_reads_at_offset: Option<usize>,
     }
 
     fn spawn_mock_sftp_server(
@@ -721,6 +972,7 @@ mod tests {
                 let mut bytes_buf = Bytes::from(body);
                 let pkt = Packet::try_from(&mut bytes_buf).unwrap();
 
+                let mut should_drop = false;
                 let reply: Packet = {
                     let mut state = fs_ref.lock().unwrap();
                     match pkt {
@@ -789,7 +1041,11 @@ mod tests {
                             let path = state.handles.get(r.handle.as_bytes()).unwrap().clone();
                             let (data, _) = state.files.get(&path).unwrap();
                             let off = r.offset as usize;
-                            if off >= data.len() {
+                            let effective_len = state
+                                .truncate_reads_at_offset
+                                .map(|cap| cap.min(data.len()))
+                                .unwrap_or(data.len());
+                            if off >= effective_len {
                                 Status {
                                     id: r.id,
                                     status_code: StatusCode::Eof,
@@ -798,7 +1054,7 @@ mod tests {
                                 }
                                 .into()
                             } else {
-                                let end = (off + r.len as usize).min(data.len());
+                                let end = (off + r.len as usize).min(effective_len);
                                 Data {
                                     id: r.id,
                                     data: data[off..end].to_vec(),
@@ -808,6 +1064,9 @@ mod tests {
                         }
                         Packet::Write(w) => {
                             let path = state.handles.get(w.handle.as_bytes()).unwrap().clone();
+                            if state.drop_on_write_to_path.as_deref() == Some(path.as_str()) {
+                                should_drop = true;
+                            }
                             let entry = state.files.get_mut(&path).unwrap();
                             let off = w.offset as usize;
                             if entry.0.len() < off + w.data.len() {
@@ -906,6 +1165,9 @@ mod tests {
                         other => panic!("unexpected packet in test: {other:?}"),
                     }
                 };
+                if should_drop {
+                    break;
+                }
                 let encoded = Bytes::try_from(reply).unwrap();
                 if stream.write_all(&encoded).await.is_err() {
                     break;
@@ -949,9 +1211,26 @@ mod tests {
 
         let raw = SftpSession::new(client_io).await.unwrap();
         let sftp = OrbitSftpSession::new(raw);
-        sftp.write_file_atomic("/etc/app.conf".to_string(), b"legacy=ok\n".to_vec())
+
+        // 1. Default strict atomic mode MUST fail closed without moving or unlinking `/etc/app.conf`!
+        let strict_res = sftp
+            .write_file_atomic("/etc/app.conf".to_string(), b"legacy=ok\n".to_vec())
+            .await;
+        assert!(matches!(
+            strict_res,
+            Err(OrbitCoreError::SftpNonAtomicUnsupported)
+        ));
+        {
+            let state = fs.lock().unwrap();
+            assert_eq!(state.files.len(), 1, "partial file must be cleaned up");
+            let (content, _) = state.files.get("/etc/app.conf").unwrap();
+            assert_eq!(content, b"old=1\n", "original file must remain untouched");
+        }
+
+        // 2. Explicit legacy overwrite (`allow_legacy_overwrite = true`) succeeds in-place without unlinking
+        sftp.write_file_safe("/etc/app.conf".to_string(), b"legacy=ok\n".to_vec(), true)
             .await
-            .expect("legacy SFTP v3 backup-swap overwrite should succeed");
+            .expect("explicit legacy overwrite should succeed");
 
         let state = fs.lock().unwrap();
         assert_eq!(state.posix_rename_calls, 0);
@@ -959,6 +1238,86 @@ mod tests {
         let (content, perms) = state.files.get("/etc/app.conf").unwrap();
         assert_eq!(content, b"legacy=ok\n");
         assert_eq!(perms & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn legacy_overwrite_mid_write_disconnect_never_removes_original_path_and_keeps_backup() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let fs = spawn_mock_sftp_server(server_io, false);
+        {
+            let mut state = fs.lock().unwrap();
+            state.files.insert(
+                "/etc/sshd_config".to_string(),
+                (b"PermitRootLogin no\n".to_vec(), 0o100600),
+            );
+            state.drop_on_write_to_path = Some("/etc/sshd_config".to_string());
+        }
+
+        let raw = SftpSession::new(client_io).await.unwrap();
+        let sftp = OrbitSftpSession::new(raw);
+        let res = sftp
+            .write_file_safe(
+                "/etc/sshd_config".to_string(),
+                b"PermitRootLogin prohibit-password\n".to_vec(),
+                true,
+            )
+            .await;
+        assert!(res.is_err(), "simulated disconnect must return error");
+
+        let state = fs.lock().unwrap();
+        assert!(
+            state.files.contains_key("/etc/sshd_config"),
+            "original path /etc/sshd_config must NEVER disappear even on mid-overwrite disconnect"
+        );
+        let (bak_bytes, _) = state
+            .files
+            .get("/etc/.sshd_config.orbitssh.bak")
+            .expect("deterministic backup must exist intact alongside target");
+        assert_eq!(bak_bytes, b"PermitRootLogin no\n");
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_downloads_and_incomplete_uploads() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let fs = spawn_mock_sftp_server(server_io, true);
+
+        let raw = SftpSession::new(client_io).await.unwrap();
+        let sftp = OrbitSftpSession::new(raw);
+
+        // 1. Incomplete upload (declaring 100 bytes, writing only 40 bytes) must fail & clean up `.partial`
+        let bad_up = sftp
+            .begin_upload("/var/tmp/incomplete.bin".to_string(), Some(100), false)
+            .await
+            .unwrap();
+        bad_up.write_chunk(vec![7u8; 40]).await.unwrap();
+        assert!(bad_up.finish().await.is_err());
+        assert!(fs.lock().unwrap().files.is_empty());
+
+        // 2. Truncated download (server metadata reports 1000 bytes, stream drops/EOFs at 400 bytes)
+        {
+            let mut state = fs.lock().unwrap();
+            state
+                .files
+                .insert("/var/tmp/big.bin".to_string(), (vec![9u8; 1000], 0o100644));
+            state.truncate_reads_at_offset = Some(400);
+        }
+
+        let dl = sftp
+            .begin_download("/var/tmp/big.bin".to_string())
+            .await
+            .unwrap();
+        assert_eq!(dl.total_bytes(), 1000);
+        let first = dl.read_chunk(16_384).await.unwrap();
+        assert_eq!(first.len(), 400);
+        let second = dl.read_chunk(16_384).await;
+        assert!(
+            second.is_err(),
+            "premature EOF before 1000 bytes MUST error instead of returning empty completion chunk"
+        );
+        assert!(
+            dl.finish_verified().await.is_err(),
+            "finish_verified MUST reject truncated download"
+        );
     }
 
     #[tokio::test]
@@ -1014,7 +1373,7 @@ mod tests {
         assert_eq!(stat.size, 90_000);
         assert_eq!(stat.permissions & 0o777, 0o750);
 
-        // 4. Multi-chunk streaming download
+        // 4. Multi-chunk streaming download + mandatory length verification
         let dl = sftp
             .begin_download("/var/tmp/release.tar".to_string())
             .await
@@ -1028,6 +1387,7 @@ mod tests {
             }
             received.extend_from_slice(&chunk);
         }
+        assert_eq!(dl.finish_verified().await.unwrap(), 90_000);
         assert_eq!(received, payload);
 
         // 5. Recursive delete

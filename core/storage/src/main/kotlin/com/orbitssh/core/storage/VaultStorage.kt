@@ -37,6 +37,8 @@ data class VaultSnapshot(
     val hasSavedCloudMasterPassword: Boolean = false,
     val duressCloudAction: DuressCloudAction = DuressCloudAction.NONE,
     val hasDuressCloudTicket: Boolean = false,
+    val isDuressProtectionPendingActivation: Boolean = false,
+    val mutationRevision: Long = 0L,
 )
 
 data class NewSyncedKeyRecord(
@@ -98,10 +100,13 @@ interface VaultStorage {
     suspend fun readCloudBaselineJsonUtf8(): ByteArray?
     suspend fun saveDuressCloudProtection(action: DuressCloudAction, ticketUtf8: ByteArray?)
     suspend fun readDuressCloudTicketUtf8(): ByteArray?
+    suspend fun markDuressCloudTicketPendingActivation()
+    suspend fun isDuressCloudTicketPendingActivation(): Boolean
     suspend fun clearDuressCloudTicket()
     suspend fun clearCloudSession()
 
     suspend fun applyMergedCloudVault(
+        expectedMutationRevision: Long,
         hosts: List<HostProfile>,
         hostTotpUrisUtf8: Map<String, ByteArray> = emptyMap(),
         keys: List<NewSyncedKeyRecord>,
@@ -111,7 +116,7 @@ interface VaultStorage {
         pins: List<KnownHostPin>,
         updatedAccount: OrbitCloudAccountState,
         newBaselineJsonUtf8: ByteArray,
-    )
+    ): Boolean
 }
 
 class SqliteVaultStorage(
@@ -460,18 +465,28 @@ class SqliteVaultStorage(
                 hasSavedCloudMasterPassword = hasCloudMasterPwd,
                 duressCloudAction = DuressCloudAction.fromId(settingsText[KEY_CLOUD_DURESS_ACTION]),
                 hasDuressCloudTicket = hasDuressTicket,
+                isDuressProtectionPendingActivation = hasDuressTicket && settingsText[KEY_CLOUD_DURESS_PENDING] == "1",
+                mutationRevision = settingsText[KEY_LOCAL_MUTATION_REV]?.toLongOrNull() ?: 0L,
             )
         }
     }
 
     override suspend fun upsertHost(host: HostProfile) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.insertWithOnConflict(
-                "hosts",
-                null,
-                hostContentValues(host),
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict(
+                    "hosts",
+                    null,
+                    hostContentValues(host),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -479,11 +494,18 @@ class SqliteVaultStorage(
     override suspend fun deleteHost(hostId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val db = helper.writableDatabase
-            db.delete("hosts", "id = ?", arrayOf(hostId))
-            db.delete("host_totp", "host_id = ?", arrayOf(hostId))
-            db.delete("port_forwards", "host_id = ?", arrayOf(hostId))
-            val clearJump = ContentValues().apply { putNull("jump_host_id") }
-            db.update("hosts", clearJump, "jump_host_id = ?", arrayOf(hostId))
+            db.beginTransaction()
+            try {
+                db.delete("hosts", "id = ?", arrayOf(hostId))
+                db.delete("host_totp", "host_id = ?", arrayOf(hostId))
+                db.delete("port_forwards", "host_id = ?", arrayOf(hostId))
+                val clearJump = ContentValues().apply { putNull("jump_host_id") }
+                db.update("hosts", clearJump, "jump_host_id = ?", arrayOf(hostId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -492,11 +514,19 @@ class SqliteVaultStorage(
         val aad = "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8)
         val encrypted = cipher.encrypt(totpUriUtf8, aad)
         mutex.withLock {
-            val cv = ContentValues().apply {
-                put("host_id", hostId)
-                put("encrypted_totp_uri", encrypted)
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                val cv = ContentValues().apply {
+                    put("host_id", hostId)
+                    put("encrypted_totp_uri", encrypted)
+                }
+                db.insertWithOnConflict("host_totp", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
-            helper.writableDatabase.insertWithOnConflict("host_totp", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             Unit
         }
     }
@@ -520,34 +550,66 @@ class SqliteVaultStorage(
 
     override suspend fun clearHostTotpUri(hostId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.delete("host_totp", "host_id = ?", arrayOf(hostId))
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("host_totp", "host_id = ?", arrayOf(hostId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun markHostConnected(hostId: String, timestampMs: Long) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val cv = ContentValues().apply { put("last_connected_at", timestampMs) }
-            helper.writableDatabase.update("hosts", cv, "id = ?", arrayOf(hostId))
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                val cv = ContentValues().apply { put("last_connected_at", timestampMs) }
+                db.update("hosts", cv, "id = ?", arrayOf(hostId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun pinHostKey(pin: KnownHostPin) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.insertWithOnConflict(
-                "known_host_pins",
-                null,
-                pinContentValues(pin),
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict(
+                    "known_host_pins",
+                    null,
+                    pinContentValues(pin),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun deleteHostPin(trustKey: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.delete("known_host_pins", "trust_key = ?", arrayOf(trustKey))
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("known_host_pins", "trust_key = ?", arrayOf(trustKey))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -556,12 +618,20 @@ class SqliteVaultStorage(
         val aad = "ssh_key:${metadata.id}".toByteArray(StandardCharsets.UTF_8)
         val encrypted = cipher.encrypt(privateKeyUtf8, aad)
         mutex.withLock {
-            helper.writableDatabase.insertWithOnConflict(
-                "ssh_keys",
-                null,
-                keyContentValues(metadata, encrypted),
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict(
+                    "ssh_keys",
+                    null,
+                    keyContentValues(metadata, encrypted),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -587,9 +657,16 @@ class SqliteVaultStorage(
     override suspend fun deleteKey(keyId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val db = helper.writableDatabase
-            db.delete("ssh_keys", "id = ?", arrayOf(keyId))
-            val clearKey = ContentValues().apply { putNull("auth_key_id") }
-            db.update("hosts", clearKey, "auth_key_id = ?", arrayOf(keyId))
+            db.beginTransaction()
+            try {
+                db.delete("ssh_keys", "id = ?", arrayOf(keyId))
+                val clearKey = ContentValues().apply { putNull("auth_key_id") }
+                db.update("hosts", clearKey, "auth_key_id = ?", arrayOf(keyId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -598,12 +675,20 @@ class SqliteVaultStorage(
         val aad = "ssh_pwd:${metadata.id}".toByteArray(StandardCharsets.UTF_8)
         val encrypted = cipher.encrypt(passwordUtf8, aad)
         mutex.withLock {
-            helper.writableDatabase.insertWithOnConflict(
-                "ssh_passwords",
-                null,
-                passwordContentValues(metadata, encrypted),
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict(
+                    "ssh_passwords",
+                    null,
+                    passwordContentValues(metadata, encrypted),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -629,47 +714,86 @@ class SqliteVaultStorage(
     override suspend fun deletePassword(passwordId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val db = helper.writableDatabase
-            db.delete("ssh_passwords", "id = ?", arrayOf(passwordId))
-            val clearPwd = ContentValues().apply { putNull("auth_password_id") }
-            db.update("hosts", clearPwd, "auth_password_id = ?", arrayOf(passwordId))
+            db.beginTransaction()
+            try {
+                db.delete("ssh_passwords", "id = ?", arrayOf(passwordId))
+                val clearPwd = ContentValues().apply { putNull("auth_password_id") }
+                db.update("hosts", clearPwd, "auth_password_id = ?", arrayOf(passwordId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun upsertSnippet(snippet: SnippetItem) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.insertWithOnConflict(
-                "snippets",
-                null,
-                snippetContentValues(snippet),
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict(
+                    "snippets",
+                    null,
+                    snippetContentValues(snippet),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun deleteSnippet(snippetId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.delete("snippets", "id = ?", arrayOf(snippetId))
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("snippets", "id = ?", arrayOf(snippetId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun upsertForward(rule: PortForwardRule) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.insertWithOnConflict(
-                "port_forwards",
-                null,
-                forwardContentValues(rule),
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict(
+                    "port_forwards",
+                    null,
+                    forwardContentValues(rule),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
 
     override suspend fun deleteForward(ruleId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.delete("port_forwards", "id = ?", arrayOf(ruleId))
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("port_forwards", "id = ?", arrayOf(ruleId))
+                bumpMutationRevisionLocked(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
             Unit
         }
     }
@@ -845,6 +969,7 @@ class SqliteVaultStorage(
             db.beginTransaction()
             try {
                 putTextSetting(db, KEY_CLOUD_DURESS_ACTION, action.name)
+                db.delete("kv_settings", "k = ?", arrayOf(KEY_CLOUD_DURESS_PENDING))
                 if (encTicket != null) {
                     putBlobSetting(db, KEY_CLOUD_DURESS_TICKET, encTicket)
                 } else {
@@ -863,19 +988,67 @@ class SqliteVaultStorage(
         }
     }
 
+    override suspend fun markDuressCloudTicketPendingActivation() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val db = helper.writableDatabase
+            val hasTicket = db.query(
+                "kv_settings",
+                arrayOf("v_blob"),
+                "k = ?",
+                arrayOf(KEY_CLOUD_DURESS_TICKET),
+                null,
+                null,
+                null,
+            ).use { c -> c.moveToFirst() && !c.isNull(0) }
+            if (hasTicket) {
+                putTextSetting(db, KEY_CLOUD_DURESS_PENDING, "1")
+            }
+        }
+    }
+
+    override suspend fun isDuressCloudTicketPendingActivation(): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val db = helper.readableDatabase
+            val hasTicket = db.query(
+                "kv_settings",
+                arrayOf("v_blob"),
+                "k = ?",
+                arrayOf(KEY_CLOUD_DURESS_TICKET),
+                null,
+                null,
+                null,
+            ).use { c -> c.moveToFirst() && !c.isNull(0) }
+            if (!hasTicket) return@withLock false
+            db.query(
+                "kv_settings",
+                arrayOf("v_text"),
+                "k = ?",
+                arrayOf(KEY_CLOUD_DURESS_PENDING),
+                null,
+                null,
+                null,
+            ).use { c -> c.moveToFirst() && !c.isNull(0) && c.getString(0) == "1" }
+        }
+    }
+
     override suspend fun clearDuressCloudTicket() = withContext(Dispatchers.IO) {
         mutex.withLock {
             val db = helper.writableDatabase
-            db.delete("kv_settings", "k IN (?, ?)", arrayOf(KEY_CLOUD_DURESS_TICKET, KEY_CLOUD_DURESS_ACTION))
+            db.delete(
+                "kv_settings",
+                "k IN (?, ?, ?)",
+                arrayOf(KEY_CLOUD_DURESS_TICKET, KEY_CLOUD_DURESS_ACTION, KEY_CLOUD_DURESS_PENDING),
+            )
             Unit
         }
     }
 
     override suspend fun clearCloudSession() = withContext(Dispatchers.IO) {
         mutex.withLock {
-            helper.writableDatabase.delete(
+            val db = helper.writableDatabase
+            db.delete(
                 "kv_settings",
-                "k IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "k IN (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 arrayOf(
                     KEY_CLOUD_USER_ID,
                     KEY_CLOUD_EMAIL,
@@ -886,8 +1059,6 @@ class SqliteVaultStorage(
                     KEY_CLOUD_TOKEN,
                     KEY_CLOUD_MASTER_PWD,
                     KEY_CLOUD_BASELINE,
-                    KEY_CLOUD_DURESS_ACTION,
-                    KEY_CLOUD_DURESS_TICKET,
                 ),
             )
             Unit
@@ -895,6 +1066,7 @@ class SqliteVaultStorage(
     }
 
     override suspend fun applyMergedCloudVault(
+        expectedMutationRevision: Long,
         hosts: List<HostProfile>,
         hostTotpUrisUtf8: Map<String, ByteArray>,
         keys: List<NewSyncedKeyRecord>,
@@ -904,7 +1076,7 @@ class SqliteVaultStorage(
         pins: List<KnownHostPin>,
         updatedAccount: OrbitCloudAccountState,
         newBaselineJsonUtf8: ByteArray,
-    ) = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(Dispatchers.IO) {
         val encryptedTotp = hostTotpUrisUtf8.mapValues { (hostId, uriBytes) ->
             cipher.encrypt(uriBytes, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
         }
@@ -929,6 +1101,13 @@ class SqliteVaultStorage(
             val db = helper.writableDatabase
             db.beginTransaction()
             try {
+                val currentRev = readMutationRevisionLocked(db)
+                if (currentRev != expectedMutationRevision) {
+                    // Do NOT advance KEY_CLOUD_BASELINE or overwrite local tables when CAS fails:
+                    // KEY_CLOUD_BASELINE must remain the last common ancestor actually applied to local storage!
+                    return@withLock false
+                }
+
                 db.delete("hosts", null, null)
                 hosts.asReversed().forEach { h ->
                     db.insertWithOnConflict("hosts", null, hostContentValues(h), SQLiteDatabase.CONFLICT_REPLACE)
@@ -970,11 +1149,32 @@ class SqliteVaultStorage(
 
                 writeCloudAccountSettingsLocked(db, updatedAccount)
                 putBlobSetting(db, KEY_CLOUD_BASELINE, encryptedBaseline)
+                bumpMutationRevisionLocked(db)
                 db.setTransactionSuccessful()
+                true
             } finally {
                 db.endTransaction()
             }
         }
+    }
+
+    private fun readMutationRevisionLocked(db: SQLiteDatabase): Long {
+        return db.query(
+            "kv_settings",
+            arrayOf("v_text"),
+            "k = ?",
+            arrayOf(KEY_LOCAL_MUTATION_REV),
+            null,
+            null,
+            null,
+        ).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getString(0).toLongOrNull() ?: 0L else 0L
+        }
+    }
+
+    private fun bumpMutationRevisionLocked(db: SQLiteDatabase) {
+        val next = readMutationRevisionLocked(db) + 1L
+        putTextSetting(db, KEY_LOCAL_MUTATION_REV, next.toString())
     }
 
     private fun ensureDeviceIdLocked(db: SQLiteDatabase): String {
@@ -1120,6 +1320,8 @@ class SqliteVaultStorage(
         private const val KEY_CLOUD_BASELINE = "cloud_baseline_json"
         private const val KEY_CLOUD_DURESS_ACTION = "cloud_duress_action"
         private const val KEY_CLOUD_DURESS_TICKET = "cloud_duress_ticket"
+        private const val KEY_CLOUD_DURESS_PENDING = "cloud_duress_pending_activation"
+        private const val KEY_LOCAL_MUTATION_REV = "local_mutation_rev"
 
         fun defaultSnippets(): List<SnippetItem> = listOf(
             SnippetItem("sn-df", "Disk usage", "System", "df -h"),
@@ -1158,6 +1360,8 @@ class InMemoryVaultStorage(
     private var encryptedCloudBaseline: ByteArray? = null
     private var duressCloudAction: DuressCloudAction = DuressCloudAction.NONE
     private var encryptedDuressTicket: ByteArray? = null
+    private var duressPendingActivation: Boolean = false
+    private var mutationRevision: Long = 0L
 
     override suspend fun loadSnapshot(): VaultSnapshot = mutex.withLock {
         VaultSnapshot(
@@ -1174,11 +1378,15 @@ class InMemoryVaultStorage(
             hasSavedCloudMasterPassword = encryptedCloudMasterPwd != null,
             duressCloudAction = duressCloudAction,
             hasDuressCloudTicket = encryptedDuressTicket != null,
+            isDuressProtectionPendingActivation = encryptedDuressTicket != null && duressPendingActivation,
+            mutationRevision = mutationRevision,
         )
     }
 
     override suspend fun upsertHost(host: HostProfile) = mutex.withLock {
         hosts[host.id] = host.copy(hasTotp = hostTotps.containsKey(host.id))
+        mutationRevision++
+        Unit
     }
 
     override suspend fun deleteHost(hostId: String) = mutex.withLock {
@@ -1186,10 +1394,14 @@ class InMemoryVaultStorage(
         hostTotps.remove(hostId)
         forwards.entries.removeIf { it.value.hostId == hostId }
         hosts.replaceAll { _, h -> if (h.jumpHostId == hostId) h.copy(jumpHostId = null) else h }
+        mutationRevision++
+        Unit
     }
 
     override suspend fun saveHostTotpUri(hostId: String, totpUriUtf8: ByteArray) = mutex.withLock {
         hostTotps[hostId] = cipher.encrypt(totpUriUtf8, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
+        mutationRevision++
+        Unit
     }
 
     override suspend fun readHostTotpUriUtf8(hostId: String): ByteArray? = mutex.withLock {
@@ -1199,11 +1411,15 @@ class InMemoryVaultStorage(
 
     override suspend fun clearHostTotpUri(hostId: String) = mutex.withLock {
         hostTotps.remove(hostId)
+        mutationRevision++
         Unit
     }
 
     override suspend fun markHostConnected(hostId: String, timestampMs: Long) = mutex.withLock {
-        hosts[hostId]?.let { hosts[hostId] = it.copy(lastConnectedAt = timestampMs) }
+        hosts[hostId]?.let {
+            hosts[hostId] = it.copy(lastConnectedAt = timestampMs)
+            mutationRevision++
+        }
         Unit
     }
 
@@ -1211,16 +1427,21 @@ class InMemoryVaultStorage(
         pins[pin.trustKey] = pin.copy(
             pinnedAtEpochMs = if (pin.pinnedAtEpochMs > 0L) pin.pinnedAtEpochMs else System.currentTimeMillis(),
         )
+        mutationRevision++
+        Unit
     }
 
     override suspend fun deleteHostPin(trustKey: String) = mutex.withLock {
         pins.remove(trustKey)
+        mutationRevision++
         Unit
     }
 
     override suspend fun saveKey(metadata: KeychainKey, privateKeyUtf8: ByteArray) = mutex.withLock {
         val aad = "ssh_key:${metadata.id}".toByteArray(StandardCharsets.UTF_8)
         keys[metadata.id] = metadata to cipher.encrypt(privateKeyUtf8, aad)
+        mutationRevision++
+        Unit
     }
 
     override suspend fun readPrivateKeyUtf8(keyId: String): ByteArray? = mutex.withLock {
@@ -1231,11 +1452,15 @@ class InMemoryVaultStorage(
     override suspend fun deleteKey(keyId: String) = mutex.withLock {
         keys.remove(keyId)
         hosts.replaceAll { _, h -> if (h.authKeyId == keyId) h.copy(authKeyId = null) else h }
+        mutationRevision++
+        Unit
     }
 
     override suspend fun savePassword(metadata: KeychainPassword, passwordUtf8: ByteArray) = mutex.withLock {
         val aad = "ssh_pwd:${metadata.id}".toByteArray(StandardCharsets.UTF_8)
         passwords[metadata.id] = metadata to cipher.encrypt(passwordUtf8, aad)
+        mutationRevision++
+        Unit
     }
 
     override suspend fun readPasswordUtf8(passwordId: String): ByteArray? = mutex.withLock {
@@ -1246,23 +1471,31 @@ class InMemoryVaultStorage(
     override suspend fun deletePassword(passwordId: String) = mutex.withLock {
         passwords.remove(passwordId)
         hosts.replaceAll { _, h -> if (h.authPasswordId == passwordId) h.copy(authPasswordId = null) else h }
+        mutationRevision++
+        Unit
     }
 
     override suspend fun upsertSnippet(snippet: SnippetItem) = mutex.withLock {
         snippets[snippet.id] = snippet
+        mutationRevision++
+        Unit
     }
 
     override suspend fun deleteSnippet(snippetId: String) = mutex.withLock {
         snippets.remove(snippetId)
+        mutationRevision++
         Unit
     }
 
     override suspend fun upsertForward(rule: PortForwardRule) = mutex.withLock {
         forwards[rule.id] = rule
+        mutationRevision++
+        Unit
     }
 
     override suspend fun deleteForward(ruleId: String) = mutex.withLock {
         forwards.remove(ruleId)
+        mutationRevision++
         Unit
     }
 
@@ -1372,6 +1605,7 @@ class InMemoryVaultStorage(
         ticketUtf8: ByteArray?,
     ) = mutex.withLock {
         duressCloudAction = action
+        duressPendingActivation = false
         encryptedDuressTicket = if (action != DuressCloudAction.NONE && ticketUtf8 != null && ticketUtf8.isNotEmpty()) {
             cipher.encrypt(ticketUtf8, "cloud_duress_ticket".toByteArray(StandardCharsets.UTF_8))
         } else {
@@ -1385,9 +1619,20 @@ class InMemoryVaultStorage(
         }
     }
 
+    override suspend fun markDuressCloudTicketPendingActivation() = mutex.withLock {
+        if (encryptedDuressTicket != null) {
+            duressPendingActivation = true
+        }
+    }
+
+    override suspend fun isDuressCloudTicketPendingActivation(): Boolean = mutex.withLock {
+        encryptedDuressTicket != null && duressPendingActivation
+    }
+
     override suspend fun clearDuressCloudTicket() = mutex.withLock {
         duressCloudAction = DuressCloudAction.NONE
         encryptedDuressTicket = null
+        duressPendingActivation = false
     }
 
     override suspend fun clearCloudSession() = mutex.withLock {
@@ -1395,11 +1640,14 @@ class InMemoryVaultStorage(
         encryptedCloudToken = null
         encryptedCloudMasterPwd = null
         encryptedCloudBaseline = null
-        duressCloudAction = DuressCloudAction.NONE
-        encryptedDuressTicket = null
+        if (!duressPendingActivation) {
+            duressCloudAction = DuressCloudAction.NONE
+            encryptedDuressTicket = null
+        }
     }
 
     override suspend fun applyMergedCloudVault(
+        expectedMutationRevision: Long,
         hosts: List<HostProfile>,
         hostTotpUrisUtf8: Map<String, ByteArray>,
         keys: List<NewSyncedKeyRecord>,
@@ -1409,7 +1657,11 @@ class InMemoryVaultStorage(
         pins: List<KnownHostPin>,
         updatedAccount: OrbitCloudAccountState,
         newBaselineJsonUtf8: ByteArray,
-    ) = mutex.withLock {
+    ): Boolean = mutex.withLock {
+        if (mutationRevision != expectedMutationRevision) {
+            return@withLock false
+        }
+
         this.hostTotps.clear()
         hostTotpUrisUtf8.forEach { (hostId, uriBytes) ->
             this.hostTotps[hostId] = cipher.encrypt(uriBytes, "host_totp:$hostId".toByteArray(StandardCharsets.UTF_8))
@@ -1443,5 +1695,7 @@ class InMemoryVaultStorage(
             newBaselineJsonUtf8,
             "cloud_baseline".toByteArray(StandardCharsets.UTF_8),
         )
+        this.mutationRevision++
+        true
     }
 }

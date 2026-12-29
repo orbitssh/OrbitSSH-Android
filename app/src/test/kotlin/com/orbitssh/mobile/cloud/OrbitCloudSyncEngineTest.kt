@@ -124,7 +124,7 @@ class OrbitCloudSyncEngineTest {
                     pins = emptyList(),
                     hasConvergentV2 = remoteSchemaVersion == 2,
                 ),
-                outgoingPayloadJson = "{\"hostsCount\":${combined.size}}",
+                outgoingPayloadJson = "{\"hosts\":[${combined.joinToString(",") { "\"${it.id}\"" }}]}",
                 outputSchemaVersion = remoteSchemaVersion?.toUInt(),
                 needsUpload = true,
             )
@@ -199,6 +199,9 @@ class OrbitCloudSyncEngineTest {
         var syncAllowed = true
         var failFirstUploadWith412 = false
         var uploadAttempts = 0
+        var downloadAttempts = 0
+        var failDuressActivationOffline = false
+        var onFirstUploadInFlight: (suspend () -> Unit)? = null
         var remoteFile: OrbitSyncedFile? = OrbitSyncedFile(
             meta = OrbitSyncedFileMeta(
                 version = 3,
@@ -257,6 +260,7 @@ class OrbitCloudSyncEngineTest {
         }
 
         override suspend fun downloadPersonalVault(token: String, knownEtag: String?): RemotePersonalVaultResponse {
+            downloadAttempts++
             val file = remoteFile ?: return RemotePersonalVaultResponse.Empty
             return RemotePersonalVaultResponse.Present(
                 etag = "\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\"",
@@ -271,6 +275,9 @@ class OrbitCloudSyncEngineTest {
             expectedEtag: String?,
         ): String {
             uploadAttempts++
+            if (uploadAttempts == 1) {
+                onFirstUploadInFlight?.invoke()
+            }
             if (failFirstUploadWith412 && uploadAttempts == 1) {
                 throw OrbitCloudException(OrbitCloudErrorCode.CONFLICT_PRECONDITION, "412")
             }
@@ -355,6 +362,7 @@ class OrbitCloudSyncEngineTest {
         }
 
         override suspend fun activateDuressProtection(ticket: String): Boolean {
+            if (failDuressActivationOffline) return false
             activatedTicket = ticket
             return ticket == issuedTicket
         }
@@ -368,6 +376,7 @@ class OrbitCloudSyncEngineTest {
         badMasterPassword = "ERR_MASTER",
         conflict = "ERR_CONFLICT",
         rateLimited = "ERR_RATE",
+        duressProtectionPending = "ERR_DURESS_PENDING",
     )
 
     @Before
@@ -513,5 +522,108 @@ class OrbitCloudSyncEngineTest {
         advanceUntilIdle()
         assertEquals("ERR_NOT_ENABLED", vm.state.value.bannerMessage)
         assertEquals(0, transport.uploadAttempts)
+    }
+
+    @Test
+    fun duressIsolationPurgesMemoryBlocksAllCloudSyncAndEnforcesOfflinePendingBarrier() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        val transport = FakeOrbitCloudTransport().apply {
+            failDuressActivationOffline = true // Simulate offline airplane mode during duress unlock!
+        }
+        val vm = OrbitViewModel(
+            storage = store,
+            sessionRepo = NoOpSessionRepository(),
+            coreBridge = FakeCloudCoreBridge(),
+            cloudTransport = transport,
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        vm.saveHost(HostProfile("h-secret", "Prod Core DB", "10.0.0.99", 22, "postgres", HostGroup.DATABASE))
+        vm.signInOrbitCloud("ops@orbitssh.com", "Account#Pass", "SIGNED_IN", errors)
+        advanceUntilIdle()
+        vm.syncOrbitCloudNow("Master#2026", rememberMasterPassword = true, doneMessageFmt = { h, k -> "SYNC:$h:$k" }, errors = errors)
+        advanceUntilIdle()
+        vm.configureDuressCloudProtection(DuressCloudAction.PURGE, "PROTECTED", errors)
+        advanceUntilIdle()
+
+        val uploadsBeforeDuress = transport.uploadAttempts
+        val downloadsBeforeDuress = transport.downloadAttempts
+
+        // Enter Duress Workspace while device is offline
+        vm.clearBanner()
+        vm.enterDuressWorkspace()
+        advanceUntilIdle()
+
+        // 1. Real vault state MUST be purged from OrbitUiState memory (not just hidden in UI!)
+        assertTrue(vm.state.value.alternateWorkspaceActive)
+        assertTrue("Real hosts must be wiped from state memory", vm.state.value.hosts.isEmpty())
+        assertNull("Real cloudAccount must be wiped from state memory", vm.state.value.cloudAccount)
+        assertEquals(false, vm.state.value.hasSavedCloudMasterPassword)
+
+        // 2. Attempting to trigger cloud sync (e.g. via quick badge or programmatic call) MUST be blocked at business layer!
+        vm.syncOrbitCloudNow(null, false, { h, k -> "LEAKED:$h:$k" }, errors)
+        advanceUntilIdle()
+        assertNull("Duress mode must never leak host/key sync counts", vm.state.value.bannerMessage)
+        assertEquals(uploadsBeforeDuress, transport.uploadAttempts)
+        assertEquals(downloadsBeforeDuress, transport.downloadAttempts)
+
+        // 3. Adding a decoy host in duress mode must NEVER touch primary storage
+        vm.saveHost(HostProfile("h-decoy", "Decoy Dev Box", "192.168.1.50", 22, "guest"))
+        advanceUntilIdle()
+        val primarySnap = store.loadSnapshot()
+        assertTrue("Decoy host must never be written to primary storage", primarySnap.hosts.none { it.id == "h-decoy" })
+        assertTrue("Primary secret host must remain intact in primary storage", primarySnap.hosts.any { it.id == "h-secret" })
+        assertTrue("Pending offline duress protection barrier must be persisted", store.isDuressCloudTicketPendingActivation())
+
+        // 4. Exit duress and unlock primary while STILL offline -> sync must be blocked by pending duress barrier!
+        vm.lockWorkspace()
+        vm.unlockWithPrimary()
+        advanceUntilIdle()
+        assertEquals(2, vm.state.value.hosts.size) // h-desktop + h-secret restored
+
+        vm.syncOrbitCloudNow(null, false, { h, k -> "SYNC:$h:$k" }, errors)
+        advanceUntilIdle()
+        assertEquals("ERR_DURESS_PENDING", vm.state.value.bannerMessage)
+
+        // 5. Network comes back online -> sync flushes pending duress ticket (204) first and then proceeds!
+        transport.failDuressActivationOffline = false
+        vm.syncOrbitCloudNow(null, false, { h, k -> "SYNC:$h:$k" }, errors)
+        advanceUntilIdle()
+        assertEquals("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ABCDE", transport.activatedTicket)
+        assertEquals("SYNC:2:0", vm.state.value.bannerMessage)
+    }
+
+    @Test
+    fun concurrentLocalHostEditDuringNetworkUploadIsNeverOverwrittenByStaleSyncSnapshot() = runTest(testDispatcher) {
+        val store = InMemoryVaultStorage()
+        val transport = FakeOrbitCloudTransport()
+        val vm = OrbitViewModel(
+            storage = store,
+            sessionRepo = NoOpSessionRepository(),
+            coreBridge = FakeCloudCoreBridge(),
+            cloudTransport = transport,
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        vm.saveHost(HostProfile("h-initial", "Initial Host", "10.1.0.1", 22, "root"))
+        vm.signInOrbitCloud("ops@orbitssh.com", "Account#Pass", "SIGNED_IN", errors)
+        advanceUntilIdle()
+
+        // Inject a concurrent local host creation WHILE the first cloud upload PUT is in flight!
+        transport.onFirstUploadInFlight = {
+            store.upsertHost(HostProfile("h-mid-sync", "Created Mid-Sync", "10.1.0.99", 2222, "sre"))
+        }
+
+        vm.syncOrbitCloudNow("Master#2026", rememberMasterPassword = true, doneMessageFmt = { h, k -> "SYNCED:$h:$k" }, errors = errors)
+        advanceUntilIdle()
+
+        // CAS detected the concurrent local write during upload #1, refused to clobber `h-mid-sync`,
+        // and automatically re-merged & uploaded #2 containing all 3 hosts (`h-desktop`, `h-initial`, `h-mid-sync`)!
+        assertEquals(2, transport.uploadAttempts)
+        val finalHostIds = store.loadSnapshot().hosts.map { it.id }.toSet()
+        assertEquals(setOf("h-desktop", "h-initial", "h-mid-sync"), finalHostIds)
+        assertEquals("SYNCED:3:0", vm.state.value.bannerMessage)
     }
 }
