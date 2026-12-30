@@ -5,4 +5,14 @@
     <string name="service_notif_title">OrbitSSH</string>
     <string name="service_notif_body">当前活跃 SSH 会话：%1$d</string>
     <string name="service_notif_disconnect_all">全部断开</string>
+    <string name="session_missing">此会话已不存在。</string>
+    <string name="session_not_connected">此会话已断开连接。</string>
+    <string name="session_not_found">找不到会话。</string>
+    <string name="sftp_error">SFTP 操作失败。</string>
+    <string name="folder_name_invalid">请输入有效的文件夹名称。</string>
+    <string name="file_name_invalid">请输入有效的文件或文件夹名称。</string>
+    <string name="upload_name_invalid">无法使用此文件名上传。</string>
+    <string name="upload_source_failed">无法读取选定的文件。</string>
+    <string name="terminal_reconnected">已重新连接至 %1$s</string>
+    <string name="terminal_closed">会话已关闭：%1$s</string>
 </resources>

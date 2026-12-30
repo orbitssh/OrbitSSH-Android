@@ -300,10 +300,9 @@ fun SessionsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = stringResource(
-                            R.string.session_disconnected_fmt,
-                            active.closedReason?.takeIf { it.isNotBlank() } ?: "closed",
-                        ),
+                        text = active.closedReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                            stringResource(R.string.session_disconnected_fmt, reason)
+                        } ?: stringResource(R.string.session_disconnected),
                         color = OrbitMidnight.Warning,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -860,7 +859,7 @@ private fun SftpBrowserPanel(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = if (entry.isDir) "DIR" else "FILE",
+                                            text = stringResource(if (entry.isDir) R.string.sftp_directory else R.string.sftp_file),
                                             color = if (entry.isDir) OrbitMidnight.Primary else OrbitMidnight.Muted,
                                             fontSize = 10.sp,
                                             fontFamily = FontFamily.Monospace,

@@ -12,6 +12,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import com.orbitssh.core.bridge.HostKeyApproval
 import com.orbitssh.core.bridge.KeyboardInteractiveApproval
@@ -256,7 +257,7 @@ class SshSessionService : Service() {
             ?: run {
                 credential.close()
                 jumpCredential?.close()
-                throw IllegalStateException("Session no longer exists")
+                throw IllegalStateException(localText(R.string.session_missing))
             }
 
         var jumpSession: OrbitSshSession? = null
@@ -330,7 +331,8 @@ class SshSessionService : Service() {
                 newOnSendBytes = newWriter::enqueueBytes,
                 newOnResizePty = newWriter::enqueueResize,
             )
-            val banner = "\r\n\u001B[92m[Reconnected to ${host.username}@${host.hostname}:${host.port}]\u001B[0m\r\n"
+            val connectedText = localText(R.string.terminal_reconnected, "${host.username}@${host.hostname}:${host.port}")
+            val banner = "\r\n\u001B[92m[$connectedText]\u001B[0m\r\n"
             controller.appendOutput(banner.toByteArray(StandardCharsets.UTF_8))
 
             val hadSftpLoaded = existing.sftpEntries.isNotEmpty() || existing.currentSftpPath != "/"
@@ -389,7 +391,8 @@ class SshSessionService : Service() {
                     writer.close()
                     cancelSftpTransfer(sessionId)
                     stopForwardsForSession(sessionId)
-                    val msg = "\r\n\u001B[90m[Session closed: $reason]\u001B[0m\r\n"
+                    val closedText = localText(R.string.terminal_closed, reason)
+                    val msg = "\r\n\u001B[90m[$closedText]\u001B[0m\r\n"
                     controller.appendOutput(msg.toByteArray(StandardCharsets.UTF_8))
                     _sessions.update { list ->
                         list.map {
@@ -471,7 +474,7 @@ class SshSessionService : Service() {
     suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> {
         val live = _sessions.value.firstOrNull {
             it.id == sessionId && it.status == SessionStatus.CONNECTED
-        } ?: return Result.failure(IllegalStateException("Session is not connected"))
+        } ?: return Result.failure(IllegalStateException(localText(R.string.session_not_connected)))
         return runCatching {
             coreBridge.probeServerStats(live.sshSession)
         }
@@ -528,7 +531,7 @@ class SshSessionService : Service() {
 
     private suspend fun ensureSftpSession(sessionId: String): OrbitSftpSession {
         val current = _sessions.value.firstOrNull { it.id == sessionId }
-            ?: throw IllegalStateException("Session not found")
+            ?: throw IllegalStateException(localText(R.string.session_not_found))
         current.sftpSession?.let { return it }
         val opened = current.sshSession.openSftp()
         updateSession(sessionId) { it.copy(sftpSession = opened) }
@@ -553,7 +556,7 @@ class SshSessionService : Service() {
             }
         }.onFailure { err ->
             updateSession(sessionId) {
-                it.copy(sftpLoading = false, sftpError = err.message ?: "SFTP error")
+                it.copy(sftpLoading = false, sftpError = err.message ?: localText(R.string.sftp_error))
             }
         }
     }
@@ -591,7 +594,7 @@ class SshSessionService : Service() {
 
     suspend fun createSftpDir(sessionId: String, parentPath: String, name: String): Result<Unit> {
         val cleanName = sanitizeSingleFileName(name)
-            ?: return Result.failure(IllegalArgumentException("Invalid directory name"))
+            ?: return Result.failure(IllegalArgumentException(localText(R.string.folder_name_invalid)))
         val fullPath = joinRemotePath(parentPath, cleanName)
         return runCatching {
             val sftp = ensureSftpSession(sessionId)
@@ -602,7 +605,7 @@ class SshSessionService : Service() {
 
     suspend fun renameSftpEntry(sessionId: String, oldPath: String, newName: String): Result<Unit> {
         val cleanName = sanitizeSingleFileName(newName)
-            ?: return Result.failure(IllegalArgumentException("Invalid file or folder name"))
+            ?: return Result.failure(IllegalArgumentException(localText(R.string.file_name_invalid)))
         val parent = parentOfRemotePath(oldPath)
         val newPath = joinRemotePath(parent, cleanName)
         return runCatching {
@@ -711,7 +714,7 @@ class SshSessionService : Service() {
         openInput: () -> InputStream?,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanName = sanitizeSingleFileName(fileName)
-            ?: return@withContext Result.failure(IllegalArgumentException("Unsafe filename"))
+            ?: return@withContext Result.failure(IllegalArgumentException(localText(R.string.upload_name_invalid)))
         val targetPath = joinRemotePath(remoteDirPath, cleanName)
         val job = currentCoroutineContext()[Job]
         if (job != null) activeTransfers[sessionId] = job
@@ -729,7 +732,7 @@ class SshSessionService : Service() {
 
         try {
             val sftp = ensureSftpSession(sessionId)
-            val input = openInput() ?: throw IllegalStateException("Unable to read selected local file")
+            val input = openInput() ?: throw IllegalStateException(localText(R.string.upload_source_failed))
             val expectedBytes = totalBytes.takeIf { it > 0L }
             val uploadHandle = coreBridge.beginUpload(
                 sftp = sftp,
@@ -872,14 +875,18 @@ class SshSessionService : Service() {
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
 
+    private fun localText(id: Int, vararg args: Any): String =
+        ContextCompat.getContextForLanguage(this).getString(id, *args)
+
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val strings = ContextCompat.getContextForLanguage(this)
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                getString(R.string.service_notif_channel_name),
+                strings.getString(R.string.service_notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = getString(R.string.service_notif_channel_desc)
+                description = strings.getString(R.string.service_notif_channel_desc)
                 setShowBadge(false)
             }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -888,6 +895,7 @@ class SshSessionService : Service() {
     }
 
     private fun buildNotification(count: Int): Notification {
+        val strings = ContextCompat.getContextForLanguage(this)
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         val contentIntent = launchIntent?.let {
             PendingIntent.getActivity(
@@ -905,14 +913,14 @@ class SshSessionService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_terminal)
-            .setContentTitle(getString(R.string.service_notif_title))
-            .setContentText(getString(R.string.service_notif_body, count))
+            .setContentTitle(strings.getString(R.string.service_notif_title))
+            .setContentText(strings.getString(R.string.service_notif_body, count))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(contentIntent)
-            .addAction(0, getString(R.string.service_notif_disconnect_all), disconnectIntent)
+            .addAction(0, strings.getString(R.string.service_notif_disconnect_all), disconnectIntent)
             .build()
     }
 

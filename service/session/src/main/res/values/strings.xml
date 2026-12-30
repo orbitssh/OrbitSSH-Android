@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="service_notif_channel_name">Active SSH Sessions</string>
-    <string name="service_notif_channel_desc">Keeps active SSH terminal and SFTP connections alive in the background</string>
+    <string name="service_notif_channel_name">Active SSH sessions</string>
+    <string name="service_notif_channel_desc">Shows SSH sessions running in the background.</string>
     <string name="service_notif_title">OrbitSSH</string>
     <string name="service_notif_body">Active SSH sessions: %1$d</string>
-    <string name="service_notif_disconnect_all">Disconnect All</string>
+    <string name="service_notif_disconnect_all">Disconnect all</string>
+    <string name="session_missing">This session no longer exists.</string>
+    <string name="session_not_connected">This session is disconnected.</string>
+    <string name="session_not_found">Session not found.</string>
+    <string name="sftp_error">SFTP operation failed.</string>
+    <string name="folder_name_invalid">Enter a valid folder name.</string>
+    <string name="file_name_invalid">Enter a valid file or folder name.</string>
+    <string name="upload_name_invalid">This filename cannot be used for uploads.</string>
+    <string name="upload_source_failed">Could not read the selected file.</string>
+    <string name="terminal_reconnected">Reconnected to %1$s</string>
+    <string name="terminal_closed">Session closed: %1$s</string>
 </resources>

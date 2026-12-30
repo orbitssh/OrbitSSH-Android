@@ -103,6 +103,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { Spacer(Modifier.height(4.dp)) }
+            item { AppLanguagePicker() }
 
             // Orbit Cloud E2EE Sync & Team Shared Vaults Card — strictly ZERO payment, pricing, or upgrade UI
             item {

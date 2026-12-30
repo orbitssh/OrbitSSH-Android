@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Marks English as an explicit match when it precedes Chinese in a locale list. -->
+    <string name="app_language">App language</string>
+</resources>

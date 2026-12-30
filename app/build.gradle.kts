@@ -11,6 +11,8 @@ android {
     defaultConfig {
         applicationId = "com.orbitssh.mobile"
         minSdk = 26
+        // Do not advertise or partially select translations contributed by dependencies.
+        resourceConfigurations += listOf("en", "zh-rCN")
         targetSdk = 35
         versionCode = 5
         versionName = "1.0.2"
@@ -79,6 +81,7 @@ dependencies {
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.appcompat)
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

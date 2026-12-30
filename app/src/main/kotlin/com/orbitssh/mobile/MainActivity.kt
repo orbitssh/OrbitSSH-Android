@@ -53,6 +53,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.FragmentActivity
 import com.orbitssh.core.model.HostProfile
 import com.orbitssh.mobile.security.BiometricUnlockHelper
@@ -74,7 +75,7 @@ import com.orbitssh.mobile.ui.theme.OrbitMidnight
 import com.orbitssh.mobile.ui.theme.OrbitMidnightTheme
 import com.orbitssh.service.session.SessionStatus
 
-class MainActivity : FragmentActivity() {
+class MainActivity : AppCompatActivity() {
 
     private val viewModel: OrbitViewModel by viewModels { OrbitViewModel.factory(applicationContext) }
 
@@ -135,11 +136,9 @@ private fun OrbitAndroidApp(
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
 
     val pubkeyCopiedText = stringResource(R.string.pubkey_copied)
-    val keyGeneratedAlgTemplate = stringResource(R.string.key_generated_alg_fmt, "%s")
     val keyImportedText = stringResource(R.string.key_imported)
     val passwordSavedText = stringResource(R.string.password_saved)
     val lockErrorText = stringResource(R.string.lock_error)
-    val lockCooldownTemplate = stringResource(R.string.lock_cooldown_fmt, 999991)
     val lockMinCharsText = stringResource(R.string.lock_min_chars)
     val lockSavedText = stringResource(R.string.lock_saved)
     val lockClearedText = stringResource(R.string.lock_cleared)
@@ -154,15 +153,10 @@ private fun OrbitAndroidApp(
     val connectFailedText = stringResource(R.string.connect_failed)
     val sessionReconnectedToast = stringResource(R.string.session_reconnected_toast)
     val hostTotpInvalidText = stringResource(R.string.host_totp_invalid)
-    val hostTotpCopiedTemplate = stringResource(R.string.host_totp_copied_fmt, "%s", 999991)
-    val sshConfigImportedTemplate = stringResource(R.string.import_ssh_config_done_fmt, 999991)
     val sshConfigEmptyText = stringResource(R.string.import_ssh_config_empty)
-    val cloudHistoryRestoredTemplate = stringResource(R.string.cloud_history_restored_fmt, 999991)
 
     val cloudSignedInToast = stringResource(R.string.cloud_signed_in_toast)
     val cloudSignedOutToast = stringResource(R.string.cloud_signed_out_toast)
-    val cloudSyncDoneTemplate = stringResource(R.string.cloud_sync_done_fmt, 999991, 999992)
-    val cloudTeamsLoadedTemplate = stringResource(R.string.cloud_teams_loaded_fmt, 999991, 999992)
     val cloudTeamsEmptyToast = stringResource(R.string.cloud_teams_empty)
     val cloudErrorMessages = CloudErrorMessages(
         invalidCredentials = stringResource(R.string.cloud_err_invalid_cred),
@@ -232,7 +226,7 @@ private fun OrbitAndroidApp(
                         attempt = attempt,
                         onInvalid = { lockError = lockErrorText },
                         onCooldown = { secs ->
-                            lockError = lockCooldownTemplate.replace("999991", secs.toString())
+                            lockError = context.getString(R.string.lock_cooldown_fmt, secs)
                         },
                     )
                 },
@@ -313,9 +307,7 @@ private fun OrbitAndroidApp(
                                     masterPasswordInput = null,
                                     rememberMasterPassword = false,
                                     doneMessageFmt = { h, k ->
-                                        cloudSyncDoneTemplate
-                                            .replace("999991", h.toString())
-                                            .replace("999992", k.toString())
+                                        context.getString(R.string.cloud_sync_done_fmt, h, k)
                                     },
                                     errors = cloudErrorMessages,
                                 )
@@ -344,9 +336,7 @@ private fun OrbitAndroidApp(
                             onCodeReady = { code, secsLeft ->
                                 clipboard?.setPrimaryClip(ClipData.newPlainText("orbitssh-totp", code))
                                 viewModel.postBanner(
-                                    hostTotpCopiedTemplate
-                                        .replace("%s", code)
-                                        .replace("999991", secsLeft.toString()),
+                                    context.getString(R.string.host_totp_copied_fmt, code, secsLeft),
                                 )
                             },
                             errorMessage = hostTotpInvalidText,
@@ -383,8 +373,6 @@ private fun OrbitAndroidApp(
                 )
 
                 MainTab.VAULT -> {
-                    val forwardNeedSessionFmt = stringResource(R.string.forward_need_session, "%s")
-                    val forwardStartedFmt = stringResource(R.string.forward_started, 999991)
                     VaultScreen(
                         state = state,
                         activeForwards = activeForwards,
@@ -393,7 +381,7 @@ private fun OrbitAndroidApp(
                             viewModel.generateSshKey(
                                 algorithm = alg,
                                 customName = customName,
-                                successMessage = keyGeneratedAlgTemplate.replace("%s", alg.displayLabel),
+                                successMessage = context.getString(R.string.key_generated_alg_fmt, alg.displayLabel),
                             )
                         },
                         onImportKey = { name, pem, passphrase ->
@@ -415,8 +403,9 @@ private fun OrbitAndroidApp(
                         onToggleForward = { rule ->
                             viewModel.toggleForward(
                                 rule = rule,
-                                needSessionMessageFmt = { hostName -> forwardNeedSessionFmt.replace("%s", hostName) },
-                                startedMessageFmt = { port -> forwardStartedFmt.replace("999991", port.toString()) },
+                                needSessionMessageFmt = { hostName -> context.getString(R.string.forward_need_session, hostName) },
+                                startedMessageFmt = { port -> context.getString(R.string.forward_started, port) },
+                                failureMessage = context.getString(R.string.forward_failed),
                             )
                         },
                         onBannerMessage = viewModel::postBanner,
@@ -438,9 +427,7 @@ private fun OrbitAndroidApp(
                             masterPasswordInput = masterPwd,
                             rememberMasterPassword = rememberMaster,
                             doneMessageFmt = { h, k ->
-                                cloudSyncDoneTemplate
-                                    .replace("999991", h.toString())
-                                    .replace("999992", k.toString())
+                                context.getString(R.string.cloud_sync_done_fmt, h, k)
                             },
                             errors = cloudErrorMessages,
                         )
@@ -449,9 +436,7 @@ private fun OrbitAndroidApp(
                         viewModel.unlockOrbitTeams(
                             accountPasswordInput = accountPwd,
                             loadedFmt = { t, h ->
-                                cloudTeamsLoadedTemplate
-                                    .replace("999991", t.toString())
-                                    .replace("999992", h.toString())
+                                context.getString(R.string.cloud_teams_loaded_fmt, t, h)
                             },
                             emptyTeamsToast = cloudTeamsEmptyToast,
                             errors = cloudErrorMessages,
@@ -462,7 +447,7 @@ private fun OrbitAndroidApp(
                         viewModel.restoreCloudVersion(
                             revision = revision,
                             masterPasswordInput = masterPwd,
-                            restoredFmt = { ver -> cloudHistoryRestoredTemplate.replace("999991", ver.toString()) },
+                            restoredFmt = { ver -> context.getString(R.string.cloud_history_restored_fmt, ver) },
                             errors = cloudErrorMessages,
                         )
                     },
@@ -592,7 +577,7 @@ private fun OrbitAndroidApp(
                 showImportSshConfigDialog = false
                 viewModel.importOpenSshConfig(
                     configText = configText,
-                    importedFmt = { count -> sshConfigImportedTemplate.replace("999991", count.toString()) },
+                    importedFmt = { count -> context.getString(R.string.import_ssh_config_done_fmt, count) },
                     emptyMessage = sshConfigEmptyText,
                 )
             },

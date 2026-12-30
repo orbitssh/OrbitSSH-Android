@@ -98,11 +98,11 @@
     <string name="sftp_new_dir">新建目录</string>
     <string name="sftp_refresh">刷新</string>
     <string name="sftp_empty">当前目录为空</string>
-    <string name="sftp_atomic_save">原子安全保存 (posix-rename)</string>
-    <string name="sftp_saved">已通过原子重命名安全保存</string>
+    <string name="sftp_atomic_save">保存更改</string>
+    <string name="sftp_saved">文件已保存</string>
     <string name="sftp_uploading_fmt">正在上传 %1$s</string>
     <string name="sftp_downloading_fmt">正在下载 %1$s</string>
-    <string name="sftp_upload_done">文件已通过原子写入上传完成</string>
+    <string name="sftp_upload_done">上传完成</string>
     <string name="sftp_download_done">文件已下载到本地存储</string>
     <string name="sftp_transfer_cancelled">已取消文件传输</string>
     <string name="sftp_renamed">已重命名远端文件</string>
@@ -276,6 +276,12 @@
     <string name="cloud_err_duress_pending">存在待送达的胁迫云端保护凭据，完成投递前已阻止云同步</string>
 
     <string name="sftp_legacy_overwrite_title">旧版 SFTP 服务器不支持原子替换</string>
-    <string name="sftp_legacy_overwrite_desc">远端不支持 posix-rename 原子重命名。是否先在同目录创建 .orbitssh.bak 完整备份，再原地覆盖 %1$s（不移除原路径）？</string>
-    <string name="sftp_legacy_overwrite_confirm">备份并覆盖</string>
+    <string name="sftp_legacy_overwrite_desc">此服务器无法以原子方式替换 %1$s。若覆盖中断，文件可能不完整。继续前，请另行备份原文件。</string>
+    <string name="sftp_legacy_overwrite_confirm">原地覆盖</string>
+    <string name="app_language">应用语言</string>
+    <string name="language_system">跟随系统语言</string>
+    <string name="session_disconnected">已断开连接</string>
+    <string name="sftp_directory">文件夹</string>
+    <string name="sftp_file">文件</string>
+    <string name="forward_failed">无法启动端口转发</string>
 </resources>

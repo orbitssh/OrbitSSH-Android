@@ -14,12 +14,12 @@ with_timeout() {
 }
 
 if [[ -f "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" ]]; then
-  echo "=== Running Android OS instrumentation tests (Keystore, SQLite WAL, JNI, Lock/Duress) ==="
+  echo "=== Running Android OS instrumentation tests (Keystore, SQLite WAL, JNI, lock/duress, app language) ==="
   with_timeout 30 adb uninstall com.orbitssh.mobile >/dev/null 2>&1 || true
   with_timeout 30 adb uninstall com.orbitssh.mobile.test >/dev/null 2>&1 || true
   with_timeout 60 adb install -r "app/build/outputs/apk/debug/app-debug.apk"
   with_timeout 60 adb install -r "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
-  INST_OUT="$(with_timeout 180 adb shell am instrument -w -e class com.orbitssh.mobile.ProductionHardeningInstrumentedTest com.orbitssh.mobile.test/androidx.test.runner.AndroidJUnitRunner)"
+  INST_OUT="$(with_timeout 180 adb shell am instrument -w -e class com.orbitssh.mobile.ProductionHardeningInstrumentedTest,com.orbitssh.mobile.AppLanguageInstrumentedTest com.orbitssh.mobile.test/androidx.test.runner.AndroidJUnitRunner)"
   echo "$INST_OUT"
   if ! echo "$INST_OUT" | grep -q "OK (" || echo "$INST_OUT" | grep -qE "FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed"; then
     echo "ERROR: Instrumentation test suite failed!" >&2

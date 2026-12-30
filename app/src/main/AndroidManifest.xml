@@ -13,7 +13,16 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:localeConfig="@xml/locales_config"
         android:theme="@style/OrbitMidnightTheme">
+        <!-- AndroidX persists explicit choices on API 26–32 and migrates them on OS upgrade.
+             Fresh installs leave the locale list empty to follow Android preferences. -->
+        <service
+            android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
+            android:enabled="false"
+            android:exported="false">
+            <meta-data android:name="autoStoreLocales" android:value="true" />
+        </service>
         <activity
             android:name=".MainActivity"
             android:exported="true"

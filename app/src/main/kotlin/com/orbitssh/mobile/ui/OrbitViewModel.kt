@@ -1531,6 +1531,7 @@ class OrbitViewModel(
         rule: PortForwardRule,
         needSessionMessageFmt: (String) -> String,
         startedMessageFmt: (Int) -> String,
+        failureMessage: String,
     ) {
         if (activeForwards.value.containsKey(rule.id)) {
             sessionRepo.stopLocalForward(rule.id)
@@ -1546,7 +1547,7 @@ class OrbitViewModel(
                     val msg = if (err.message == "NO_ACTIVE_SESSION_FOR_HOST") {
                         needSessionMessageFmt(hostName)
                     } else {
-                        err.message ?: "Forward failed"
+                        err.message ?: failureMessage
                     }
                     postBanner(msg)
                 }

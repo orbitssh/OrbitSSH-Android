@@ -4,7 +4,7 @@
 
 <h1 align="center">OrbitSSH for Android</h1>
 
-<p align="center"><strong>Open-source native SSH, SFTP &amp; E2EE Cloud Sync client for Android — powered by Rust <code>russh</code>, Jetpack Compose, and Termux native terminal.</strong></p>
+<p align="center"><strong>An open-source SSH client for Android with SFTP file transfers, a native terminal, and end-to-end encrypted cloud sync.</strong></p>
 
 <p align="center">
   <a href="https://orbitssh.com">Website</a> ·
@@ -23,7 +23,16 @@ OrbitSSH Android is built as a standalone multi-module project with **zero billi
 | **Encrypted Local Vault** | `:core:storage` (`SQLite` WAL + Android Keystore `AES-256-GCM` + `PBKDF2-HMAC-SHA256`) | Persists hosts, pinned host fingerprints, snippets, port-forward rules (`-L`/`-D`/`-R`), and hardware-encrypted private keys/passwords/TOTP secrets/cloud tokens/duress protection tickets; supports primary App Lock, Biometric Unlock, and isolated Duress workspace |
 | **Terminal Engine** | Termux `terminal-emulator` + `terminal-view` (Apache-2.0) | Native Canvas rendering, ANSI/24-bit color, CJK Pinyin composing overlay, long-press/transcript copy, sticky extra-keys bar, multi-line paste confirmation, and in-place one-tap session reconnect preserving full scrollback |
 | **Session Lifecycle** | `SshSessionService` (`ForegroundService` `specialUse`) + `SessionRepository` | Sequential FIFO input channel per session, background survival without Android 15 6-hour `dataSync` cap, cancellable 64 KiB streaming SFTP transfers, graceful SSH disconnect on service teardown |
-| **UI & Localization** | Kotlin + Jetpack Compose (Material 3) + bilingual resources (`en`, `zh-rCN`) | Midnight design language aligned with OrbitSSH Desktop; zero hardcoded UI strings |
+| **UI & Localization** | Kotlin + Jetpack Compose (Material 3) + bilingual resources (`en`, `zh-rCN`) | Midnight theme shared with the desktop app; English and Simplified Chinese |
+
+## App language
+
+OrbitSSH uses your Android language preferences on first launch. English is the fallback
+when none of your preferred languages are supported. To choose a language just for
+OrbitSSH, open **Settings → App language**. Choose **Use system language**, **English**,
+or **简体中文**. On Android 13 and later, the same preference is available in Android’s
+per-app language settings. Changing the display language does not change your saved
+hosts, SSH credentials, or the language used by a remote terminal.
 
 ## Module Structure
 
