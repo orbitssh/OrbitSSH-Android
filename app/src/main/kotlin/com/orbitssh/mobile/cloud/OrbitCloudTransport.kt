@@ -22,11 +22,13 @@ enum class OrbitCloudErrorCode {
     DECRYPT_FAILED,
     DURESS_PROTECTION_PENDING,
     NETWORK_OR_SERVER,
+    BACKUP_TOO_LARGE,
 }
 
 class OrbitCloudException(
     val code: OrbitCloudErrorCode,
     override val message: String,
+    val httpStatus: Int? = null,
 ) : Exception(message)
 
 sealed interface OrbitLoginOutcome {
@@ -314,7 +316,7 @@ class HttpsOrbitCloudTransport(
         mapStatusErrorIfAny(getResp.status)
         if (getResp.status == 404) return RemotePersonalVaultResponse.Empty
         if (getResp.status != 200) {
-            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "HTTP ${getResp.status}")
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "HTTP ${getResp.status}", getResp.status)
         }
         val etag = requireStrongEtag(getResp.header("etag"))
         val file = OrbitSyncedFile.fromJsonString(getResp.bodyText)
@@ -329,7 +331,7 @@ class HttpsOrbitCloudTransport(
     ): String {
         val bytes = syncedFile.toJsonString().toByteArray(StandardCharsets.UTF_8)
         if (bytes.isEmpty() || bytes.size > MAX_BACKUP_BYTES) {
-            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Encrypted backup exceeds 12 MiB limit")
+            throw OrbitCloudException(OrbitCloudErrorCode.BACKUP_TOO_LARGE, "Encrypted backup exceeds 12 MiB limit")
         }
         val headers = linkedMapOf(
             "Authorization" to "Bearer $token",
@@ -349,7 +351,7 @@ class HttpsOrbitCloudTransport(
         )
         mapStatusErrorIfAny(putResp.status)
         if (putResp.status != 204) {
-            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Unexpected upload status ${putResp.status}")
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Unexpected upload status ${putResp.status}", putResp.status)
         }
         return requireStrongEtag(putResp.header("etag"))
     }
@@ -588,6 +590,7 @@ class HttpsOrbitCloudTransport(
             else -> throw OrbitCloudException(
                 OrbitCloudErrorCode.NETWORK_OR_SERVER,
                 "Orbit Cloud returned HTTP $status",
+                httpStatus = status,
             )
         }
     }
@@ -610,7 +613,7 @@ class HttpsOrbitCloudTransport(
         }
         val resp = executeRawRequest(path, method, headers, bodyBytes)
         if (resp.status == 404) {
-            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Endpoint not found")
+            throw OrbitCloudException(OrbitCloudErrorCode.NETWORK_OR_SERVER, "Endpoint not found", resp.status)
         }
         mapStatusErrorIfAny(resp.status, isLogin = isLogin, isMfa = isMfa)
         return resp

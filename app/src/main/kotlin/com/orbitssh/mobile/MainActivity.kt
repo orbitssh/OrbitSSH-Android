@@ -103,6 +103,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.bindSessions()
+        viewModel.refreshSessionNotificationLocale(resources.configuration.locales.toLanguageTags())
         viewModel.onAppForegrounded()
     }
 
@@ -122,6 +123,7 @@ private fun OrbitAndroidApp(
     val state by viewModel.state.collectAsState()
     val sessions by viewModel.sessions.collectAsState()
     val activeForwards by viewModel.activeForwards.collectAsState()
+    val sftpEditorDrafts by viewModel.sftpEditorDrafts.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val notificationPermLauncher = rememberLauncherForActivityResult(
@@ -167,6 +169,10 @@ private fun OrbitAndroidApp(
         conflict = stringResource(R.string.cloud_err_conflict),
         rateLimited = stringResource(R.string.cloud_err_rate_limit),
         duressProtectionPending = stringResource(R.string.cloud_err_duress_pending),
+        networkOrServer = stringResource(R.string.cloud_err_network),
+        backupTooLarge = stringResource(R.string.cloud_err_backup_too_large),
+        endpointNotFound = stringResource(R.string.cloud_err_not_found),
+        httpFailure = { status -> context.getString(R.string.cloud_err_http_status, status) },
     )
 
     val ensureNotifPerm: () -> Unit = {
@@ -360,8 +366,12 @@ private fun OrbitAndroidApp(
                     onOpenSnippets = { showSnippetsDialog = true },
                     onGoHosts = { viewModel.selectTab(MainTab.HOSTS) },
                     onLoadSftp = viewModel::loadSftp,
-                    onReadSftpFile = viewModel::readSftpFile,
-                    onSaveSftpFile = viewModel::saveSftpFile,
+                    editorDrafts = sftpEditorDrafts,
+                    onOpenEditor = viewModel::openSftpEditor,
+                    onEditEditor = viewModel::editSftpEditor,
+                    onSaveEditor = viewModel::saveSftpEditor,
+                    onCloseEditor = viewModel::closeSftpEditor,
+                    onCancelEditorLegacy = viewModel::cancelSftpEditorLegacy,
                     onCreateSftpDir = viewModel::createSftpDir,
                     onRenameSftpEntry = viewModel::renameSftpEntry,
                     onChmodSftpEntry = viewModel::chmodSftpEntry,

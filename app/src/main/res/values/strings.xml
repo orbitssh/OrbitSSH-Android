@@ -276,7 +276,7 @@
     <string name="cloud_err_duress_pending">Sync is paused until Orbit Cloud receives the pending duress protection request.</string>
 
     <string name="sftp_legacy_overwrite_title">This server cannot replace files atomically</string>
-    <string name="sftp_legacy_overwrite_desc">This server cannot replace %1$s atomically. An interrupted overwrite may leave the file incomplete. Keep a separate copy of the original before continuing.</string>
+    <string name="sftp_legacy_overwrite_desc">This server cannot replace %1$s atomically. OrbitSSH will verify a separate recovery copy before writing. If interrupted, the original path may contain incomplete data. Keep a separate copy of this file and inspect any hidden .orbitssh.bak before retrying.</string>
     <string name="sftp_legacy_overwrite_confirm">Overwrite in place</string>
     <string name="app_language">App language</string>
     <string name="language_system">Use system language</string>
@@ -286,4 +286,12 @@
     <string name="forward_failed">Could not start port forwarding</string>
     <string name="language_english" translatable="false">English</string>
     <string name="language_chinese" translatable="false">简体中文</string>
+    <string name="sftp_upload_failed">Upload failed. Check the connection and try again.</string>
+    <string name="sftp_download_failed">Download failed. Check the connection and try again.</string>
+    <string name="sftp_read_failed">Could not open the remote file.</string>
+    <string name="sftp_save_failed">Could not save the file. Your draft is still open.</string>
+    <string name="cloud_err_network">Could not complete the Orbit Cloud request. Check your connection or try again later.</string>
+    <string name="cloud_err_not_found">The Orbit Cloud service or requested item could not be found.</string>
+    <string name="cloud_err_http_status">Orbit Cloud request failed (HTTP %1$d). Try again later.</string>
+    <string name="cloud_err_backup_too_large">The encrypted Orbit Cloud backup exceeds the 12 MiB limit.</string>
 </resources>

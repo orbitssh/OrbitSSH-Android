@@ -3,6 +3,7 @@ use std::sync::Arc;
 use russh_sftp::client::fs::File;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -140,67 +141,141 @@ fn validate_non_root_target(path: &str) -> Result<String, OrbitCoreError> {
     Ok(normalized.to_string())
 }
 
+fn sftp_error(detail: impl Into<String>) -> OrbitCoreError {
+    OrbitCoreError::Sftp {
+        detail: detail.into(),
+    }
+}
+
+fn is_sftp_not_found(err: &russh_sftp::client::error::Error) -> bool {
+    matches!(
+        err,
+        russh_sftp::client::error::Error::Status(st)
+            if st.status_code == russh_sftp::protocol::StatusCode::NoSuchFile
+    )
+}
+
+async fn fingerprint_remote_file(
+    session: &SftpSession,
+    path: &str,
+    expected_bytes: u64,
+) -> Result<[u8; 32], OrbitCoreError> {
+    let mut file = session
+        .open(path.to_owned())
+        .await
+        .map_err(|e| sftp_error(e.to_string()))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut digest = Sha256::new();
+    let mut count = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| sftp_error(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        count = count.saturating_add(n as u64);
+        if count > expected_bytes {
+            return Err(sftp_error("Remote file grew during verification"));
+        }
+        digest.update(&buf[..n]);
+    }
+    file.shutdown()
+        .await
+        .map_err(|e| sftp_error(e.to_string()))?;
+    let reported = session
+        .metadata(path.to_owned())
+        .await
+        .map_err(|e| sftp_error(e.to_string()))?
+        .size;
+    if count != expected_bytes || reported != Some(expected_bytes) {
+        return Err(sftp_error(format!("Remote size verification failed: expected {expected_bytes}, read {count}, reported {reported:?}")));
+    }
+    Ok(digest.finalize().into())
+}
+
 async fn copy_remote_file_verified(
     session: &SftpSession,
     src_path: &str,
     dst_path: &str,
     perms: Option<u32>,
-    expected_bytes: Option<u64>,
-) -> Result<u64, OrbitCoreError> {
+    expected_bytes: u64,
+    create_new: bool,
+) -> Result<[u8; 32], OrbitCoreError> {
     let mut src = session
-        .open(src_path.to_string())
+        .open(src_path.to_owned())
         .await
-        .map_err(|e| OrbitCoreError::Sftp {
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| sftp_error(e.to_string()))?;
     let attrs = FileAttributes {
         permissions: perms,
         ..Default::default()
     };
+    let flags = if create_new {
+        // EXCLUDE is essential: never truncate an existing file or follow an existing symlink.
+        OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE
+    } else {
+        OpenFlags::TRUNCATE | OpenFlags::WRITE
+    };
     let mut dst = session
-        .open_with_flags_and_attributes(
-            dst_path.to_string(),
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            attrs,
-        )
+        .open_with_flags_and_attributes(dst_path.to_owned(), flags, attrs)
         .await
-        .map_err(|e| OrbitCoreError::Sftp {
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| sftp_error(e.to_string()))?;
+
+    // A recovery copy must be private before any original bytes are written.
+    if create_new {
+        let mode = session
+            .metadata(dst_path.to_owned())
+            .await
+            .map_err(|e| sftp_error(e.to_string()))?
+            .permissions;
+        if mode.map(|p| p & 0o7777) != Some(0o600) {
+            return Err(sftp_error(
+                "Server did not confirm owner-only recovery backup permissions",
+            ));
+        }
+    }
 
     let mut copied = 0u64;
+    let mut digest = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = src.read(&mut buf).await.map_err(|e| OrbitCoreError::Sftp {
-            detail: e.to_string(),
-        })?;
+        let n = src
+            .read(&mut buf)
+            .await
+            .map_err(|e| sftp_error(e.to_string()))?;
         if n == 0 {
             break;
         }
+        copied = copied.saturating_add(n as u64);
+        if copied > expected_bytes {
+            return Err(sftp_error("Remote source grew during copy"));
+        }
+        digest.update(&buf[..n]);
         dst.write_all(&buf[..n])
             .await
-            .map_err(|e| OrbitCoreError::Sftp {
-                detail: e.to_string(),
-            })?;
-        copied = copied.saturating_add(n as u64);
+            .map_err(|e| sftp_error(e.to_string()))?;
     }
-    let _ = dst.sync_all().await;
-    dst.flush().await.map_err(|e| OrbitCoreError::Sftp {
-        detail: e.to_string(),
-    })?;
-    dst.shutdown().await.map_err(|e| OrbitCoreError::Sftp {
-        detail: e.to_string(),
-    })?;
+    if copied != expected_bytes {
+        return Err(sftp_error(format!(
+            "Remote copy byte count mismatch: expected {expected_bytes}, copied {copied}"
+        )));
+    }
+    dst.flush().await.map_err(|e| sftp_error(e.to_string()))?;
+    // russh-sftp sync_all is a no-op when the extension is absent. If advertised
+    // but fails, do not discard an original/recovery copy.
+    dst.sync_all()
+        .await
+        .map_err(|e| sftp_error(e.to_string()))?;
+    dst.shutdown()
+        .await
+        .map_err(|e| sftp_error(e.to_string()))?;
     let _ = src.shutdown().await;
-
-    if let Some(exp) = expected_bytes {
-        if copied != exp {
-            return Err(OrbitCoreError::Sftp {
-                detail: format!("Remote copy byte count mismatch: expected {exp}, copied {copied}"),
-            });
-        }
+    let fingerprint: [u8; 32] = digest.finalize().into();
+    if fingerprint_remote_file(session, dst_path, expected_bytes).await? != fingerprint {
+        return Err(sftp_error("Remote copy content verification failed"));
     }
-    Ok(copied)
+    Ok(fingerprint)
 }
 
 fn is_sftp_op_unsupported(err: &russh_sftp::client::error::Error) -> bool {
@@ -217,7 +292,6 @@ async fn finalize_atomic_replacement(
     target_path: String,
     had_existing_target: bool,
     existing_perms: Option<u32>,
-    existing_size: Option<u64>,
     uploaded_bytes: u64,
     allow_legacy_overwrite: bool,
 ) -> Result<(), OrbitCoreError> {
@@ -278,60 +352,105 @@ async fn finalize_atomic_replacement(
         return Err(OrbitCoreError::SftpNonAtomicUnsupported);
     }
 
-    // 4. User-confirmed legacy overwrite:
-    //    NEVER move or unlink `target_path`! Create a verified deterministic sibling
-    //    backup `.<name>.orbitssh.bak` first, then overwrite `target_path` in-place
-    //    (keeping its path, inode, and ownership intact even if disconnected mid-write),
-    //    verify remote length, and remove backup + temp only after full completion.
+    // 4. User-confirmed legacy overwrite. The original path stays present, and
+    // a distinct, verified recovery file must exist before OPEN(TRUNCATE).
+    // Never reuse or remove a pre-existing .bak: it may be the only good copy
+    // left after a previous disconnection (including one from older clients).
     let backup_path = deterministic_backup_path(&target_path)?;
-    let _ = session.remove_file(backup_path.clone()).await;
-
-    let hardlinked = matches!(
-        session
-            .hardlink(target_path.clone(), backup_path.clone())
-            .await,
-        Ok(true)
-    );
-    if !hardlinked {
-        if let Err(e) = copy_remote_file_verified(
-            session,
-            &target_path,
-            &backup_path,
-            existing_perms,
-            existing_size,
-        )
-        .await
-        {
-            let _ = session.remove_file(backup_path).await;
+    match session.symlink_metadata(backup_path.clone()).await {
+        Ok(_) => {
             let _ = session.remove_file(temp_path).await;
-            return Err(e);
+            return Err(sftp_error(format!(
+                "Recovery backup already exists at {backup_path}; inspect and recover it before retrying."
+            )));
         }
+        Err(ref e) if is_sftp_not_found(e) => {}
+        Err(e) => return Err(sftp_error(e.to_string())),
+    }
+    let current = session
+        .symlink_metadata(target_path.clone())
+        .await
+        .map_err(|e| sftp_error(e.to_string()))?;
+    if current.permissions.map(|p| p & 0o170000) != Some(0o100000) {
+        return Err(sftp_error(
+            "Legacy overwrite requires a confirmed regular file (not a symlink)",
+        ));
+    }
+    let original_bytes = current
+        .size
+        .ok_or_else(|| sftp_error("Legacy overwrite requires a known original size"))?;
+    let current_perms = current.permissions.map(|p| p & 0o7777);
+    // Backup staging is exclusive and uniquely named. A disconnect while
+    // staging leaves the original untouched, and no misleading .bak appears.
+    // Restrict staging/backup to this account; recovery keeps the target's
+    // existing permissions when writing it back.
+    let backup_stage = sibling_hidden_path(&target_path, "backup-partial")?;
+    let original_digest = copy_remote_file_verified(
+        session,
+        &target_path,
+        &backup_stage,
+        Some(0o600),
+        original_bytes,
+        true,
+    )
+    .await?;
+    if fingerprint_remote_file(session, &target_path, original_bytes).await? != original_digest {
+        return Err(sftp_error(
+            "Original changed while preparing recovery backup; overwrite cancelled",
+        ));
+    }
+    // Standard SFTP v3 RENAME must not replace an existing destination.
+    // If another writer or interrupted attempt won this name, fail closed.
+    // Do not remove either candidate on an ambiguous rename result.
+    session
+        .rename(backup_stage, backup_path.clone())
+        .await
+        .map_err(|e| {
+            sftp_error(format!(
+                "Could not publish recovery backup {backup_path}: {e}"
+            ))
+        })?;
+    if fingerprint_remote_file(session, &backup_path, original_bytes).await? != original_digest {
+        return Err(sftp_error(format!(
+            "Recovery backup verification failed at {backup_path}; overwrite cancelled"
+        )));
     }
 
-    // Copy already-uploaded `temp_path` into `target_path` in-place without ever unlinking `target_path`.
-    // Note: if the connection drops mid-write here, we intentionally leave BOTH `backup_path`
-    // (complete original file) and `target_path` (at its original path) intact for safe recovery.
-    copy_remote_file_verified(
+    // Verify the complete staged upload, and check the original once more
+    // before the non-atomic operation. After truncation, failures MUST keep
+    // the independent recovery backup and staged upload for manual recovery.
+    let upload_digest = fingerprint_remote_file(session, &temp_path, uploaded_bytes).await?;
+    if fingerprint_remote_file(session, &target_path, original_bytes).await? != original_digest {
+        return Err(sftp_error(format!(
+            "Original changed; overwrite cancelled, recovery backup retained at {backup_path}"
+        )));
+    }
+    let result = copy_remote_file_verified(
         session,
         &temp_path,
         &target_path,
-        existing_perms,
-        Some(uploaded_bytes),
+        current_perms,
+        uploaded_bytes,
+        false,
     )
-    .await?;
-
-    if let Ok(meta) = session.metadata(target_path.clone()).await {
-        if let Some(sz) = meta.size {
-            if sz != uploaded_bytes {
-                return Err(OrbitCoreError::Sftp {
-                    detail: format!(
-                        "Remote size verification failed after overwrite: expected {uploaded_bytes}, got {sz}"
-                    ),
-                });
-            }
+    .await;
+    match result {
+        Ok(digest) if digest == upload_digest => {}
+        Ok(_) => {
+            return Err(sftp_error(format!(
+                "Overwrite verification failed; original backup retained at {backup_path}"
+            )))
+        }
+        Err(e) => {
+            return Err(sftp_error(format!(
+                "Overwrite incomplete; original backup retained at {backup_path}: {e}"
+            )))
         }
     }
 
+    // Only after the destination's bytes and reported length match the staged
+    // upload may this operation remove its own recovery file. Failure to
+    // clean up simply leaves a recoverable copy; it never deletes old data.
     let _ = session.remove_file(temp_path).await;
     let _ = session.remove_file(backup_path).await;
     Ok(())
@@ -350,7 +469,6 @@ pub struct OrbitSftpUpload {
     temp_path: String,
     had_existing_target: bool,
     existing_perms: Option<u32>,
-    existing_size: Option<u64>,
     expected_bytes: Option<u64>,
     allow_legacy_overwrite: bool,
     state: Mutex<UploadState>,
@@ -427,7 +545,6 @@ impl OrbitSftpUpload {
             self.target_path.clone(),
             self.had_existing_target,
             self.existing_perms,
-            self.existing_size,
             bytes_written,
             self.allow_legacy_overwrite,
         )
@@ -480,9 +597,12 @@ impl OrbitSftpDownload {
         };
         let cap = (max_bytes as usize).clamp(4096, 256 * 1024);
         let mut buf = vec![0u8; cap];
-        let n = file.read(&mut buf).await.map_err(|e| OrbitCoreError::Sftp {
-            detail: e.to_string(),
-        })?;
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| OrbitCoreError::Sftp {
+                detail: e.to_string(),
+            })?;
         buf.truncate(n);
         if n == 0 {
             guard.file = None;
@@ -559,13 +679,13 @@ impl OrbitSftpSession {
                 detail: e.to_string(),
             })?;
         if meta.is_dir() && !meta.is_symlink() {
-            let children = self
-                .session
-                .read_dir(target.clone())
-                .await
-                .map_err(|e| OrbitCoreError::Sftp {
-                    detail: e.to_string(),
-                })?;
+            let children =
+                self.session
+                    .read_dir(target.clone())
+                    .await
+                    .map_err(|e| OrbitCoreError::Sftp {
+                        detail: e.to_string(),
+                    })?;
             for entry in children {
                 let name = entry.file_name();
                 if name == "." || name == ".." {
@@ -604,13 +724,13 @@ impl OrbitSftpSession {
                 detail: "Invalid directory path".to_string(),
             });
         }
-        let entries = self
-            .session
-            .read_dir(path.clone())
-            .await
-            .map_err(|e| OrbitCoreError::Sftp {
-                detail: e.to_string(),
-            })?;
+        let entries =
+            self.session
+                .read_dir(path.clone())
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                })?;
         let mut result = Vec::new();
         for entry in entries {
             let name = entry.file_name();
@@ -723,8 +843,9 @@ impl OrbitSftpSession {
     }
 
     /// Writes `content` safely; when `allow_legacy_overwrite` is `true`, legacy SFTP v3 servers
-    /// lacking `posix-rename` create a verified deterministic `.<name>.orbitssh.bak` backup and
-    /// overwrite `path` in-place without ever unlinking or moving `path`.
+    /// lacking `posix-rename` stage an independent byte-verified recovery copy before publishing
+    /// `.<name>.orbitssh.bak` and overwriting in-place. An existing backup blocks retry until
+    /// manually reviewed; failed writes retain it and never unlink or move the target.
     pub async fn write_file_safe(
         &self,
         path: String,
@@ -763,7 +884,6 @@ impl OrbitSftpSession {
             .as_ref()
             .and_then(|m| m.permissions)
             .map(|p| p & 0o7777);
-        let existing_size = existing_meta.as_ref().and_then(|m| m.size);
 
         let initial_attrs = FileAttributes {
             permissions: existing_perms,
@@ -774,7 +894,7 @@ impl OrbitSftpSession {
             .session
             .open_with_flags_and_attributes(
                 temp_path.clone(),
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
                 initial_attrs,
             )
             .await
@@ -788,7 +908,6 @@ impl OrbitSftpSession {
             temp_path,
             had_existing_target: existing_meta.is_some(),
             existing_perms,
-            existing_size,
             expected_bytes,
             allow_legacy_overwrite,
             state: Mutex::new(UploadState {
@@ -805,13 +924,13 @@ impl OrbitSftpSession {
         remote_path: String,
     ) -> Result<Arc<OrbitSftpDownload>, OrbitCoreError> {
         let target = validate_non_root_target(&remote_path)?;
-        let meta = self
-            .session
-            .metadata(target.clone())
-            .await
-            .map_err(|e| OrbitCoreError::Sftp {
-                detail: e.to_string(),
-            })?;
+        let meta =
+            self.session
+                .metadata(target.clone())
+                .await
+                .map_err(|e| OrbitCoreError::Sftp {
+                    detail: e.to_string(),
+                })?;
         if meta.is_dir() {
             return Err(OrbitCoreError::InvalidInput {
                 detail: "Cannot download a directory as a single file".to_string(),
@@ -866,13 +985,14 @@ impl OrbitSftpSession {
                 .map_err(|e| OrbitCoreError::Sftp {
                     detail: e.to_string(),
                 }),
-            Err(ref e) if is_sftp_op_unsupported(e) => self
-                .session
-                .rename(src, dst)
-                .await
-                .map_err(|err| OrbitCoreError::Sftp {
-                    detail: err.to_string(),
-                }),
+            Err(ref e) if is_sftp_op_unsupported(e) => {
+                self.session
+                    .rename(src, dst)
+                    .await
+                    .map_err(|err| OrbitCoreError::Sftp {
+                        detail: err.to_string(),
+                    })
+            }
             Err(e) => Err(OrbitCoreError::Sftp {
                 detail: e.to_string(),
             }),
@@ -968,15 +1088,31 @@ mod tests {
         files: HashMap<String, (Vec<u8>, u32)>,
         handles: HashMap<Vec<u8>, String>,
         posix_rename_calls: usize,
+        hardlink_calls: usize,
+        aliases: HashMap<String, String>,
         drop_on_write_to_path: Option<String>,
+        corrupt_write_to_path: Option<String>,
         truncate_reads_at_offset: Option<usize>,
     }
 
     fn spawn_mock_sftp_server(
-        mut stream: DuplexStream,
+        stream: DuplexStream,
         advertise_posix_rename: bool,
     ) -> Arc<StdMutex<MemFs>> {
-        let fs = Arc::new(StdMutex::new(MemFs::default()));
+        spawn_mock_with_state(
+            stream,
+            advertise_posix_rename,
+            false,
+            Arc::new(StdMutex::new(MemFs::default())),
+        )
+    }
+
+    fn spawn_mock_with_state(
+        mut stream: DuplexStream,
+        advertise_posix_rename: bool,
+        advertise_hardlink: bool,
+        fs: Arc<StdMutex<MemFs>>,
+    ) -> Arc<StdMutex<MemFs>> {
         let fs_ref = fs.clone();
         tokio::spawn(async move {
             loop {
@@ -1000,9 +1136,16 @@ mod tests {
                                 v.extensions
                                     .insert(extensions::POSIX_RENAME.to_string(), "1".to_string());
                             }
+                            if advertise_hardlink {
+                                v.extensions
+                                    .insert("hardlink@openssh.com".into(), "1".into());
+                            }
                             v.into()
                         }
-                        Packet::Stat(stat) => match state.files.get(&stat.path) {
+                        Packet::Stat(stat) => match state
+                            .files
+                            .get(state.aliases.get(&stat.path).unwrap_or(&stat.path))
+                        {
                             Some((data, mode)) => Attrs {
                                 id: stat.id,
                                 attrs: FileAttributes {
@@ -1020,7 +1163,10 @@ mod tests {
                             }
                             .into(),
                         },
-                        Packet::Lstat(stat) => match state.files.get(&stat.path) {
+                        Packet::Lstat(stat) => match state
+                            .files
+                            .get(state.aliases.get(&stat.path).unwrap_or(&stat.path))
+                        {
                             Some((data, mode)) => Attrs {
                                 id: stat.id,
                                 attrs: FileAttributes {
@@ -1039,21 +1185,49 @@ mod tests {
                             .into(),
                         },
                         Packet::Open(open) => {
-                            if open.pflags.contains(OpenFlags::CREATE)
-                                || open.pflags.contains(OpenFlags::TRUNCATE)
+                            let path = state
+                                .aliases
+                                .get(&open.filename)
+                                .cloned()
+                                .unwrap_or(open.filename.clone());
+                            if state.files.contains_key(&path)
+                                && open.pflags.contains(OpenFlags::EXCLUDE)
                             {
-                                let mode = open.attrs.permissions.unwrap_or(0o100644);
-                                state.files.insert(open.filename.clone(), (Vec::new(), mode));
-                            } else if !state.files.contains_key(&open.filename) {
-                                return;
+                                Status {
+                                    id: open.id,
+                                    status_code: StatusCode::Failure,
+                                    error_message: "exclusive create: file exists".into(),
+                                    language_tag: "en".into(),
+                                }
+                                .into()
+                            } else if !state.files.contains_key(&path)
+                                && !open.pflags.contains(OpenFlags::CREATE)
+                            {
+                                Status {
+                                    id: open.id,
+                                    status_code: StatusCode::NoSuchFile,
+                                    error_message: "not found".into(),
+                                    language_tag: "en".into(),
+                                }
+                                .into()
+                            } else {
+                                if let Some(existing) = state.files.get_mut(&path) {
+                                    if open.pflags.contains(OpenFlags::TRUNCATE) {
+                                        existing.0.clear();
+                                    }
+                                } else {
+                                    let mode =
+                                        open.attrs.permissions.unwrap_or(0o644) & 0o7777 | 0o100000;
+                                    state.files.insert(path.clone(), (Vec::new(), mode));
+                                }
+                                let h = format!("h-{}", open.id);
+                                state.handles.insert(h.as_bytes().to_vec(), path);
+                                Handle {
+                                    id: open.id,
+                                    handle: h.into(),
+                                }
+                                .into()
                             }
-                            let h = format!("h-{}", open.id);
-                            state.handles.insert(h.as_bytes().to_vec(), open.filename);
-                            Handle {
-                                id: open.id,
-                                handle: h.into(),
-                            }
-                            .into()
                         }
                         Packet::Read(r) => {
                             let path = state.handles.get(r.handle.as_bytes()).unwrap().clone();
@@ -1082,15 +1256,24 @@ mod tests {
                         }
                         Packet::Write(w) => {
                             let path = state.handles.get(w.handle.as_bytes()).unwrap().clone();
-                            if state.drop_on_write_to_path.as_deref() == Some(path.as_str()) {
-                                should_drop = true;
-                            }
+                            should_drop =
+                                state.drop_on_write_to_path.as_deref() == Some(path.as_str());
+                            let corrupt =
+                                state.corrupt_write_to_path.as_deref() == Some(path.as_str());
                             let entry = state.files.get_mut(&path).unwrap();
                             let off = w.offset as usize;
-                            if entry.0.len() < off + w.data.len() {
-                                entry.0.resize(off + w.data.len(), 0);
+                            let written = if should_drop {
+                                w.data.len().min(3)
+                            } else {
+                                w.data.len()
+                            };
+                            if entry.0.len() < off + written {
+                                entry.0.resize(off + written, 0);
                             }
-                            entry.0[off..off + w.data.len()].copy_from_slice(&w.data);
+                            entry.0[off..off + written].copy_from_slice(&w.data[..written]);
+                            if corrupt && written > 0 {
+                                entry.0[off] ^= 1;
+                            }
                             Status {
                                 id: w.id,
                                 status_code: StatusCode::Ok,
@@ -1130,8 +1313,9 @@ mod tests {
                             let oldp = std::str::from_utf8(&d[4..4 + l1]).unwrap().to_string();
                             let o2 = 4 + l1;
                             let l2 = u32::from_be_bytes(d[o2..o2 + 4].try_into().unwrap()) as usize;
-                            let newp =
-                                std::str::from_utf8(&d[o2 + 4..o2 + 4 + l2]).unwrap().to_string();
+                            let newp = std::str::from_utf8(&d[o2 + 4..o2 + 4 + l2])
+                                .unwrap()
+                                .to_string();
                             let val = state.files.remove(&oldp).unwrap();
                             state.files.insert(newp, val);
                             Status {
@@ -1142,8 +1326,29 @@ mod tests {
                             }
                             .into()
                         }
+                        Packet::Extended(ext) if ext.request == "hardlink@openssh.com" => {
+                            state.hardlink_calls += 1;
+                            let d = &ext.data;
+                            let l1 = u32::from_be_bytes(d[0..4].try_into().unwrap()) as usize;
+                            let oldp = std::str::from_utf8(&d[4..4 + l1]).unwrap().to_string();
+                            let o2 = 4 + l1;
+                            let l2 = u32::from_be_bytes(d[o2..o2 + 4].try_into().unwrap()) as usize;
+                            let newp = std::str::from_utf8(&d[o2 + 4..o2 + 4 + l2])
+                                .unwrap()
+                                .to_string();
+                            state.aliases.insert(newp, oldp);
+                            Status {
+                                id: ext.id,
+                                status_code: StatusCode::Ok,
+                                error_message: "ok".into(),
+                                language_tag: "en".into(),
+                            }
+                            .into()
+                        }
                         Packet::Rename(r) => {
-                            if state.files.contains_key(&r.newpath) {
+                            if state.files.contains_key(&r.newpath)
+                                || state.aliases.contains_key(&r.newpath)
+                            {
                                 Status {
                                     id: r.id,
                                     status_code: StatusCode::Failure,
@@ -1171,7 +1376,9 @@ mod tests {
                             }
                         }
                         Packet::Remove(rm) => {
-                            state.files.remove(&rm.filename);
+                            if state.aliases.remove(&rm.filename).is_none() {
+                                state.files.remove(&rm.filename);
+                            }
                             Status {
                                 id: rm.id,
                                 status_code: StatusCode::Ok,
@@ -1261,7 +1468,14 @@ mod tests {
     #[tokio::test]
     async fn legacy_overwrite_mid_write_disconnect_never_removes_original_path_and_keeps_backup() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let fs = spawn_mock_sftp_server(server_io, false);
+        // Model a legacy OpenSSH-like server advertising hard links, but not
+        // POSIX rename. A hard link aliases the same stored bytes in this server.
+        let fs = spawn_mock_with_state(
+            server_io,
+            false,
+            true,
+            Arc::new(StdMutex::new(MemFs::default())),
+        );
         {
             let mut state = fs.lock().unwrap();
             state.files.insert(
@@ -1270,28 +1484,124 @@ mod tests {
             );
             state.drop_on_write_to_path = Some("/etc/sshd_config".to_string());
         }
-
         let raw = SftpSession::new(client_io).await.unwrap();
         let sftp = OrbitSftpSession::new(raw);
         let res = sftp
             .write_file_safe(
-                "/etc/sshd_config".to_string(),
+                "/etc/sshd_config".into(),
                 b"PermitRootLogin prohibit-password\n".to_vec(),
                 true,
             )
             .await;
         assert!(res.is_err(), "simulated disconnect must return error");
+        {
+            let mut state = fs.lock().unwrap();
+            assert_eq!(
+                state.hardlink_calls, 0,
+                "backup must never alias target inode"
+            );
+            assert_eq!(state.files["/etc/sshd_config"].0, b"Per");
+            assert_eq!(
+                state.files["/etc/.sshd_config.orbitssh.bak"].0,
+                b"PermitRootLogin no\n"
+            );
+            assert!(
+                state.files.keys().any(|p| p.ends_with(".partial")),
+                "keep staged upload on interruption"
+            );
+            state.drop_on_write_to_path = None;
+            state.handles.clear();
+        }
 
-        let state = fs.lock().unwrap();
+        // Reconnect: another overwrite must preserve the only recovery copy,
+        // not replace it with a backup of the damaged 3-byte target.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        spawn_mock_with_state(server_io, false, true, fs.clone());
+        let sftp = OrbitSftpSession::new(SftpSession::new(client_io).await.unwrap());
+        let retry = sftp
+            .write_file_safe("/etc/sshd_config".into(), b"retry".to_vec(), true)
+            .await;
         assert!(
-            state.files.contains_key("/etc/sshd_config"),
-            "original path /etc/sshd_config must NEVER disappear even on mid-overwrite disconnect"
+            retry.is_err(),
+            "recovery backup must block destructive retry"
         );
-        let (bak_bytes, _) = state
-            .files
-            .get("/etc/.sshd_config.orbitssh.bak")
-            .expect("deterministic backup must exist intact alongside target");
-        assert_eq!(bak_bytes, b"PermitRootLogin no\n");
+        {
+            let state = fs.lock().unwrap();
+            assert_eq!(
+                state.files["/etc/.sshd_config.orbitssh.bak"].0,
+                b"PermitRootLogin no\n"
+            );
+            assert_eq!(state.files["/etc/sshd_config"].0, b"Per");
+        }
+        // The user's existing rename tools can preserve the damaged version,
+        // restore the independent recovery copy and retry from a known-good baseline.
+        sftp.rename_entry("/etc/sshd_config".into(), "/etc/sshd_config.damaged".into())
+            .await
+            .unwrap();
+        sftp.rename_entry(
+            "/etc/.sshd_config.orbitssh.bak".into(),
+            "/etc/sshd_config".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sftp.read_file_text("/etc/sshd_config".into(), 100)
+                .await
+                .unwrap(),
+            "PermitRootLogin no\n"
+        );
+        sftp.write_file_safe("/etc/sshd_config".into(), b"final\n".to_vec(), true)
+            .await
+            .unwrap();
+        let state = fs.lock().unwrap();
+        assert_eq!(state.files["/etc/sshd_config"].0, b"final\n");
+        assert!(!state.files.contains_key("/etc/.sshd_config.orbitssh.bak"));
+    }
+
+    #[tokio::test]
+    async fn legacy_overwrite_rejects_same_length_content_corruption_and_keeps_original() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let fs = spawn_mock_sftp_server(server_io, false);
+        {
+            let mut state = fs.lock().unwrap();
+            state
+                .files
+                .insert("/config".into(), (b"old=1".to_vec(), 0o100640));
+            state.corrupt_write_to_path = Some("/config".into());
+        }
+        let sftp = OrbitSftpSession::new(SftpSession::new(client_io).await.unwrap());
+        let result = sftp
+            .write_file_safe("/config".into(), b"new=2".to_vec(), true)
+            .await;
+        assert!(result.is_err());
+        let state = fs.lock().unwrap();
+        assert_eq!(state.files["/.config.orbitssh.bak"].0, b"old=1");
+        assert_eq!(state.files["/config"].0.len(), 5);
+        assert_ne!(state.files["/config"].0, b"new=2");
+    }
+
+    #[tokio::test]
+    async fn legacy_overwrite_truncated_backup_read_leaves_original_and_no_complete_backup() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let fs = spawn_mock_sftp_server(server_io, false);
+        {
+            let mut state = fs.lock().unwrap();
+            state
+                .files
+                .insert("/config".into(), (b"original".to_vec(), 0o100640));
+            state.truncate_reads_at_offset = Some(3);
+        }
+        let sftp = OrbitSftpSession::new(SftpSession::new(client_io).await.unwrap());
+        assert!(sftp
+            .write_file_safe("/config".into(), b"updated".to_vec(), true)
+            .await
+            .is_err());
+        let state = fs.lock().unwrap();
+        assert_eq!(state.files["/config"].0, b"original");
+        assert!(
+            !state.files.contains_key("/.config.orbitssh.bak"),
+            "never present incomplete staging as a valid backup"
+        );
     }
 
     #[tokio::test]
@@ -1367,9 +1677,15 @@ mod tests {
             .begin_upload_atomic("/var/tmp/archive.tar".to_string())
             .await
             .unwrap();
-        let written1 = upload.write_chunk(payload[..50_000].to_vec()).await.unwrap();
+        let written1 = upload
+            .write_chunk(payload[..50_000].to_vec())
+            .await
+            .unwrap();
         assert_eq!(written1, 50_000);
-        let written2 = upload.write_chunk(payload[50_000..].to_vec()).await.unwrap();
+        let written2 = upload
+            .write_chunk(payload[50_000..].to_vec())
+            .await
+            .unwrap();
         assert_eq!(written2, 90_000);
         upload.finish().await.unwrap();
 

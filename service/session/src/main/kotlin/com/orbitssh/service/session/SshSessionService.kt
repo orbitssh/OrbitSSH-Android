@@ -8,9 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.LocaleList
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
@@ -56,9 +58,6 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-class SftpLegacyNonAtomicOverwriteRequiredException :
-    Exception("Legacy SFTP server lacks atomic posix-rename; explicit confirmation is required")
-
 enum class SessionStatus {
     CONNECTED,
     CLOSED,
@@ -101,6 +100,7 @@ class SshSessionService : Service() {
     private val coreBridge = OrbitCoreBridge()
     private val runningForwards = ConcurrentHashMap<String, RunningForward>()
     private val activeTransfers = ConcurrentHashMap<String, Job>()
+    @Volatile private var notificationLocaleTags: String? = null
 
     private val _sessions = MutableStateFlow<List<LiveSshSession>>(emptyList())
     val sessions: StateFlow<List<LiveSshSession>> = _sessions.asStateFlow()
@@ -113,6 +113,30 @@ class SshSessionService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Resolve again when Android changes the system/per-app configuration,
+        // even if no Activity is attached to these long-lived sessions.
+        refreshNotificationLocale(null)
+    }
+
+    fun refreshNotificationLocale(languageTags: String?) {
+        notificationLocaleTags = languageTags
+        ensureNotificationChannel()
+        val count = _sessions.value.size
+        if (count > 0) {
+            // This notification already belongs to the running service; re-post
+            // it without restarting the service or interrupting SSH sessions.
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // Notification permission may be denied, but SSH must keep running.
+            try {
+                manager.notify(NOTIFICATION_ID, buildNotification(count))
+            } catch (_: SecurityException) {
+                // Foreground service remains active even without notification permission.
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -878,24 +902,31 @@ class SshSessionService : Service() {
     private fun localText(id: Int, vararg args: Any): String =
         ContextCompat.getContextForLanguage(this).getString(id, *args)
 
+    private fun notificationStrings(): Context {
+        val base = ContextCompat.getContextForLanguage(this)
+        val tags = notificationLocaleTags?.takeIf { it.isNotBlank() } ?: return base
+        val configuration = Configuration(base.resources.configuration)
+        configuration.setLocales(LocaleList.forLanguageTags(tags))
+        return base.createConfigurationContext(configuration)
+    }
+
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val strings = ContextCompat.getContextForLanguage(this)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                strings.getString(R.string.service_notif_channel_name),
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = strings.getString(R.string.service_notif_channel_desc)
-                setShowBadge(false)
-            }
+            val strings = notificationStrings()
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val label = strings.getString(R.string.service_notif_channel_name)
+            val channel = manager.getNotificationChannel(CHANNEL_ID) ?: NotificationChannel(
+                CHANNEL_ID, label, NotificationManager.IMPORTANCE_LOW,
+            ).apply { setShowBadge(false) }
+            // Keep the existing ID and user-selected importance/sound settings.
+            channel.name = label
+            channel.description = strings.getString(R.string.service_notif_channel_desc)
             manager.createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(count: Int): Notification {
-        val strings = ContextCompat.getContextForLanguage(this)
+        val strings = notificationStrings()
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         val contentIntent = launchIntent?.let {
             PendingIntent.getActivity(

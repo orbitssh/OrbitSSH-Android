@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withTimeout
 import java.io.InputStream
@@ -30,10 +31,14 @@ import java.io.OutputStream
 
 interface SessionRepository {
     val sessions: StateFlow<List<LiveSshSession>>
+    // Null means there is no currently bound service snapshot (e.g. Activity
+    // recreation). Empty non-null means the service actually has no sessions.
+    val attachedSessions: StateFlow<List<LiveSshSession>?>? get() = null
     val activeForwards: StateFlow<Map<String, Int>>
 
     fun bind()
     fun unbind()
+    fun refreshNotificationLocale(languageTags: String) = Unit
 
     suspend fun connectAndOpenSession(
         host: HostProfile,
@@ -108,10 +113,13 @@ class AndroidSessionRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val serviceRef = MutableStateFlow<SshSessionService?>(null)
     private var bound = false
+    private var notificationLocaleTags: String? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            serviceRef.value = (binder as? SshSessionService.LocalBinder)?.getService()
+            val service = (binder as? SshSessionService.LocalBinder)?.getService()
+            serviceRef.value = service
+            notificationLocaleTags?.let { service?.refreshNotificationLocale(it) }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -119,8 +127,12 @@ class AndroidSessionRepository(
         }
     }
 
-    override val sessions: StateFlow<List<LiveSshSession>> = serviceRef
-        .flatMapLatest { svc -> svc?.sessions ?: flowOf(emptyList()) }
+    override val attachedSessions: StateFlow<List<LiveSshSession>?> = serviceRef
+        .flatMapLatest<SshSessionService?, List<LiveSshSession>?> { svc -> svc?.sessions ?: flowOf(null) }
+        .stateIn(repoScope, SharingStarted.Eagerly, null)
+
+    override val sessions: StateFlow<List<LiveSshSession>> = attachedSessions
+        .map { it.orEmpty() }
         .stateIn(repoScope, SharingStarted.Eagerly, emptyList())
 
     override val activeForwards: StateFlow<Map<String, Int>> = serviceRef
@@ -131,6 +143,11 @@ class AndroidSessionRepository(
         if (bound) return
         val intent = Intent(appContext, SshSessionService::class.java)
         bound = appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun refreshNotificationLocale(languageTags: String) {
+        notificationLocaleTags = languageTags
+        serviceRef.value?.refreshNotificationLocale(languageTags)
     }
 
     override fun unbind() {

@@ -25,6 +25,7 @@ import com.orbitssh.core.model.OrbitCloudAccountState
 import com.orbitssh.core.model.OrbitTeamSummary
 import com.orbitssh.core.model.PortForwardRule
 import com.orbitssh.core.model.PortForwardType
+import com.orbitssh.core.model.RemoteFileEntry
 import com.orbitssh.core.model.ServerStatsSnapshot
 import com.orbitssh.core.model.SnippetItem
 import com.orbitssh.core.model.SshKeyAlgorithmOption
@@ -38,8 +39,6 @@ import com.orbitssh.core.storage.UnlockMatch
 import com.orbitssh.core.storage.VaultStorage
 import com.orbitssh.mobile.BuildConfig
 import com.orbitssh.mobile.cloud.HttpsOrbitCloudTransport
-import com.orbitssh.mobile.cloud.OrbitCloudErrorCode
-import com.orbitssh.mobile.cloud.OrbitCloudException
 import com.orbitssh.mobile.cloud.OrbitCloudSyncEngine
 import com.orbitssh.mobile.cloud.OrbitCloudTransport
 import com.orbitssh.service.session.AndroidSessionRepository
@@ -52,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uniffi.orbitssh_core.HostKeyDecision
@@ -109,17 +109,6 @@ data class KeyChangedAlertState(
     val port: Int,
     val pinnedFingerprint: String,
     val actualFingerprint: String,
-)
-
-data class CloudErrorMessages(
-    val invalidCredentials: String,
-    val invalidMfa: String,
-    val sessionExpired: String,
-    val syncNotEnabled: String,
-    val badMasterPassword: String,
-    val conflict: String,
-    val rateLimited: String,
-    val duressProtectionPending: String = "Pending duress cloud protection must complete before syncing",
 )
 
 data class OrbitUiState(
@@ -211,8 +200,32 @@ class OrbitViewModel(
 
     val sessions: StateFlow<List<LiveSshSession>> = sessionRepo.sessions
     val activeForwards: StateFlow<Map<String, Int>> = sessionRepo.activeForwards
+    internal val sftpEditor = SftpEditorController(
+        scope = viewModelScope,
+        read = sessionRepo::readSftpText,
+        write = sessionRepo::saveSftpTextAtomic,
+    )
+    val sftpEditorDrafts: StateFlow<Map<String, SftpEditorDraft>> = sftpEditor.state
+
+    fun openSftpEditor(sessionId: String, entry: RemoteFileEntry) {
+        if (!state.value.workspaceLocked && sessions.value.any { it.id == sessionId }) {
+            sftpEditor.open(sessionId, entry)
+        }
+    }
+
+    fun editSftpEditor(sessionId: String, content: String) {
+        if (!state.value.workspaceLocked) sftpEditor.edit(sessionId, content)
+    }
+    fun saveSftpEditor(sessionId: String, allowLegacy: Boolean, savedMessage: String) {
+        if (!state.value.workspaceLocked && sessions.value.any { it.id == sessionId }) {
+            sftpEditor.save(sessionId, allowLegacy) { postBanner(savedMessage) }
+        }
+    }
+    fun closeSftpEditor(sessionId: String) = sftpEditor.close(sessionId)
+    fun cancelSftpEditorLegacy(sessionId: String) = sftpEditor.cancelLegacy(sessionId)
 
     private var backgroundedAtElapsedMs: Long? = null
+    private var workspaceGeneration = 0L
 
     @Volatile
     private var duressSessionActive: Boolean = false
@@ -225,6 +238,13 @@ class OrbitViewModel(
         duressSessionActive || _state.value.alternateWorkspaceActive
 
     init {
+        sessionRepo.attachedSessions?.let { snapshots ->
+            viewModelScope.launch {
+                snapshots.collect { live ->
+                    if (live != null) sftpEditor.retainOnly(live.map { it.id }.toSet())
+                }
+            }
+        }
         viewModelScope.launch(ioDispatcher) {
             reloadFromStorage(initialLoad = true)
         }
@@ -323,6 +343,7 @@ class OrbitViewModel(
     }
 
     fun bindSessions() = sessionRepo.bind()
+    fun refreshSessionNotificationLocale(languageTags: String) = sessionRepo.refreshNotificationLocale(languageTags)
     fun unbindSessions() = sessionRepo.unbind()
 
     fun onAppBackgrounded() {
@@ -490,6 +511,7 @@ class OrbitViewModel(
     fun deleteHost(hostId: String) {
         val targetStorage = activeStorage()
         sessionRepo.sessions.value.filter { it.host.id == hostId }.forEach {
+            sftpEditor.close(it.id)
             sessionRepo.closeSession(it.id)
         }
         _state.update { s ->
@@ -1232,21 +1254,6 @@ class OrbitViewModel(
         }
     }
 
-    private fun mapCloudError(err: Throwable, msgs: CloudErrorMessages): String? {
-        val oce = err as? OrbitCloudException ?: return null
-        return when (oce.code) {
-            OrbitCloudErrorCode.INVALID_CREDENTIALS -> msgs.invalidCredentials
-            OrbitCloudErrorCode.MFA_INVALID -> msgs.invalidMfa
-            OrbitCloudErrorCode.SESSION_EXPIRED -> msgs.sessionExpired
-            OrbitCloudErrorCode.SYNC_NOT_ENABLED -> msgs.syncNotEnabled
-            OrbitCloudErrorCode.DECRYPT_FAILED -> msgs.badMasterPassword
-            OrbitCloudErrorCode.CONFLICT_PRECONDITION -> msgs.conflict
-            OrbitCloudErrorCode.RATE_LIMITED -> msgs.rateLimited
-            OrbitCloudErrorCode.DURESS_PROTECTION_PENDING -> msgs.duressProtectionPending
-            OrbitCloudErrorCode.NETWORK_OR_SERVER -> oce.message
-        }
-    }
-
     // ---- Sessions & Termius-Grade SFTP ----
 
     fun setActiveSession(sessionId: String?, sftpMode: Boolean = false) = _state.update {
@@ -1258,6 +1265,7 @@ class OrbitViewModel(
     }
 
     fun closeSession(sessionId: String) {
+        sftpEditor.close(sessionId)
         val remainingNext = sessions.value.firstOrNull { it.id != sessionId }?.id
         sessionRepo.closeSession(sessionId)
         if (_state.value.activeSessionId == sessionId) {
@@ -1306,15 +1314,21 @@ class OrbitViewModel(
         allowLegacyOverwrite: Boolean = false,
         openInput: () -> InputStream?,
         onComplete: (Result<Unit>) -> Unit,
-    ) = sessionRepo.startSftpUpload(
-        sessionId = sessionId,
-        remoteDirPath = remoteDirPath,
-        fileName = fileName,
-        totalBytes = totalBytes,
-        allowLegacyOverwrite = allowLegacyOverwrite,
-        openInput = openInput,
-        onComplete = onComplete,
-    )
+    ) {
+        if (state.value.workspaceLocked) return
+        val generation = workspaceGeneration
+        sessionRepo.startSftpUpload(
+            sessionId = sessionId,
+            remoteDirPath = remoteDirPath,
+            fileName = fileName,
+            totalBytes = totalBytes,
+            allowLegacyOverwrite = allowLegacyOverwrite,
+            openInput = openInput,
+            onComplete = { result ->
+                if (generation == workspaceGeneration && !state.value.workspaceLocked) onComplete(result)
+            },
+        )
+    }
     fun startSftpDownload(
         sessionId: String,
         remoteFilePath: String,
@@ -1322,14 +1336,23 @@ class OrbitViewModel(
         openOutput: () -> OutputStream?,
         onCleanupFailedOutput: () -> Unit = {},
         onComplete: (Result<Unit>) -> Unit,
-    ) = sessionRepo.startSftpDownload(
-        sessionId = sessionId,
-        remoteFilePath = remoteFilePath,
-        fileName = fileName,
-        openOutput = openOutput,
-        onCleanupFailedOutput = onCleanupFailedOutput,
-        onComplete = onComplete,
-    )
+    ) {
+        if (state.value.workspaceLocked) {
+            onCleanupFailedOutput()
+            return
+        }
+        val generation = workspaceGeneration
+        sessionRepo.startSftpDownload(
+            sessionId = sessionId,
+            remoteFilePath = remoteFilePath,
+            fileName = fileName,
+            openOutput = openOutput,
+            onCleanupFailedOutput = onCleanupFailedOutput,
+            onComplete = { result ->
+                if (generation == workspaceGeneration && !state.value.workspaceLocked) onComplete(result)
+            },
+        )
+    }
     fun cancelSftpTransfer(sessionId: String) = sessionRepo.cancelSftpTransfer(sessionId)
     suspend fun probeServerStats(sessionId: String): Result<ServerStatsSnapshot> =
         sessionRepo.probeServerStats(sessionId)
@@ -1653,6 +1676,8 @@ class OrbitViewModel(
             if (missingPasswordMessage != null) postBanner(missingPasswordMessage)
             return
         }
+        workspaceGeneration++
+        sftpEditor.clear()
         _state.value.tofuPrompt?.decision?.complete(HostKeyDecision.REJECT)
         _state.value.interactivePrompt?.response?.complete(emptyList())
         cloudEngine.clearUnlockedTeams()
@@ -1719,6 +1744,8 @@ class OrbitViewModel(
     fun unlockWithPrimary() {
         val wasDuress = duressSessionActive || _state.value.alternateWorkspaceActive
         if (wasDuress) {
+            workspaceGeneration++
+            sftpEditor.clear()
             sessionRepo.disconnectAll()
         }
         duressSessionActive = false
@@ -1731,6 +1758,8 @@ class OrbitViewModel(
     }
 
     fun enterDuressWorkspace() {
+        workspaceGeneration++
+        sftpEditor.clear()
         duressSessionActive = true
         duressDecoyStorage = InMemoryVaultStorage()
         cloudEngine.setDuressIsolation(true)
@@ -1773,6 +1802,12 @@ class OrbitViewModel(
         viewModelScope.launch {
             cloudEngine.activateDuressProtectionIfConfigured()
         }
+    }
+
+    override fun onCleared() {
+        workspaceGeneration++
+        sftpEditor.clear()
+        super.onCleared()
     }
 
     private fun persistCurrentPrefs() {

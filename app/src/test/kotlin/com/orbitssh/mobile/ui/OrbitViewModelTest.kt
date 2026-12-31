@@ -11,6 +11,7 @@ import com.orbitssh.core.model.HostProfile
 import com.orbitssh.core.model.ImportedSshConfigHost
 import com.orbitssh.core.model.KeychainPassword
 import com.orbitssh.core.model.PortForwardType
+import com.orbitssh.core.model.RemoteFileEntry
 import com.orbitssh.core.model.TerminalThemeId
 import com.orbitssh.core.storage.InMemoryVaultStorage
 import com.orbitssh.service.session.LiveSshSession
@@ -57,6 +58,35 @@ class OrbitViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun lockAndDuressPurgeRetainedSftpEditorState() = runTest(testDispatcher) {
+        val repo = object : NoOpSessionRepository() {
+            override suspend fun readSftpText(sessionId: String, path: String) = Result.success("private")
+        }
+        val vm = OrbitViewModel(InMemoryVaultStorage(), repo, FakeCoreBridge(), ioDispatcher = testDispatcher)
+        advanceUntilIdle()
+        vm.configurePrimaryLockPassword("Orbit#Primary", "min", "saved")
+        advanceUntilIdle()
+        val entry = RemoteFileEntry("config", "/config", false, 8, 384)
+        vm.sftpEditor.open("real-session", entry)
+        advanceUntilIdle()
+        vm.editSftpEditor("real-session", "unsaved private configuration")
+        assertEquals("unsaved private configuration", vm.sftpEditorDrafts.value["real-session"]?.content)
+        vm.lockWorkspace()
+        assertTrue(vm.sftpEditorDrafts.value.isEmpty())
+        vm.unlockWithPrimary()
+        advanceUntilIdle()
+        vm.sftpEditor.open("real-session", entry)
+        advanceUntilIdle()
+        vm.enterDuressWorkspace()
+        assertTrue(vm.sftpEditorDrafts.value.isEmpty())
+        assertTrue(vm.state.value.alternateWorkspaceActive)
+        vm.sftpEditor.open("decoy-session", entry)
+        advanceUntilIdle()
+        vm.unlockWithPrimary()
+        assertTrue(vm.sftpEditorDrafts.value.isEmpty())
     }
 
     @Test

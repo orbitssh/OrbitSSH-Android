@@ -333,8 +333,9 @@ async fn real_openssh_sftp_server_legacy_v3_denied_posix_rename_fails_closed_and
         return;
     };
     let tmp = TempDirGuard::new("orbitssh-sftp-legacy");
-    // OpenSSH 9.x/10.x supports `-P posix-rename,hardlink` to deny those extensions at protocol level.
-    let port = start_sftp_sshd(sftp_bin, vec!["-P", "posix-rename,hardlink"]).await;
+    // Disable only POSIX rename; leave hard links available to catch unsafe
+    // fallback assumptions on real OpenSSH servers.
+    let port = start_sftp_sshd(sftp_bin, vec!["-P", "posix-rename"]).await;
 
     let client = OrbitSshClient::new();
     let ssh = client

@@ -37,12 +37,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +62,9 @@ import com.orbitssh.core.terminal.OrbitTerminalSurface
 import com.orbitssh.core.terminal.TerminalBarLabels
 import com.orbitssh.mobile.R
 import com.orbitssh.mobile.ui.OrbitUiState
+import com.orbitssh.mobile.ui.SftpEditorDraft
+import com.orbitssh.mobile.ui.SftpEditorFailure
+import com.orbitssh.mobile.ui.transferFailureMessage
 import com.orbitssh.mobile.ui.theme.OrbitMidnight
 import com.orbitssh.service.session.LiveSshSession
 import com.orbitssh.service.session.SessionStatus
@@ -83,13 +88,12 @@ fun SessionsScreen(
     onOpenSnippets: () -> Unit,
     onGoHosts: () -> Unit,
     onLoadSftp: suspend (sessionId: String, path: String?) -> Unit,
-    onReadSftpFile: suspend (sessionId: String, path: String) -> Result<String>,
-    onSaveSftpFile: suspend (
-        sessionId: String,
-        path: String,
-        content: String,
-        allowLegacyOverwrite: Boolean,
-    ) -> Result<Unit>,
+    editorDrafts: Map<String, SftpEditorDraft>,
+    onOpenEditor: (String, RemoteFileEntry) -> Unit,
+    onEditEditor: (String, String) -> Unit,
+    onSaveEditor: (String, Boolean, String) -> Unit,
+    onCloseEditor: (String) -> Unit,
+    onCancelEditorLegacy: (String) -> Unit,
     onCreateSftpDir: suspend (sessionId: String, parentPath: String, name: String) -> Result<Unit>,
     onRenameSftpEntry: suspend (sessionId: String, oldPath: String, newName: String) -> Result<Unit>,
     onChmodSftpEntry: suspend (sessionId: String, path: String, octalMode: Int) -> Result<Unit>,
@@ -360,12 +364,12 @@ fun SessionsScreen(
                 onDeleteEntry = { path ->
                     onDeleteSftpEntry(active.id, path)
                 },
-                onReadFile = { filePath -> onReadSftpFile(active.id, filePath) },
-                onSaveFile = { filePath, content, allowLegacy ->
-                    onSaveSftpFile(active.id, filePath, content, allowLegacy).also { res ->
-                        if (res.isSuccess) onBannerMessage(savedToast)
-                    }
-                },
+                editorDraft = editorDrafts[active.id],
+                onOpenEditor = { entry -> onOpenEditor(active.id, entry) },
+                onEditEditor = { content -> onEditEditor(active.id, content) },
+                onSaveEditor = { legacy -> onSaveEditor(active.id, legacy, savedToast) },
+                onCloseEditor = { onCloseEditor(active.id) },
+                onCancelEditorLegacy = { onCancelEditorLegacy(active.id) },
                 onStartUpload = { fileName, totalBytes, allowLegacy, openInput, onDone ->
                     onStartSftpUpload(
                         active.id,
@@ -510,8 +514,12 @@ private fun SftpBrowserPanel(
     onRenameEntry: suspend (String, String) -> Result<Unit>,
     onChmodEntry: suspend (String, Int) -> Result<Unit>,
     onDeleteEntry: suspend (String) -> Result<Unit>,
-    onReadFile: suspend (String) -> Result<String>,
-    onSaveFile: suspend (String, String, Boolean) -> Result<Unit>,
+    editorDraft: SftpEditorDraft?,
+    onOpenEditor: (RemoteFileEntry) -> Unit,
+    onEditEditor: (String) -> Unit,
+    onSaveEditor: (Boolean) -> Unit,
+    onCloseEditor: () -> Unit,
+    onCancelEditorLegacy: () -> Unit,
     onStartUpload: (
         fileName: String,
         totalBytes: Long,
@@ -536,6 +544,8 @@ private fun SftpBrowserPanel(
 
     val uploadDoneToast = stringResource(R.string.sftp_upload_done)
     val downloadDoneToast = stringResource(R.string.sftp_download_done)
+    val uploadFailedToast = stringResource(R.string.sftp_upload_failed)
+    val downloadFailedToast = stringResource(R.string.sftp_download_failed)
     val cancelledToast = stringResource(R.string.sftp_transfer_cancelled)
     val renamedToast = stringResource(R.string.sftp_renamed)
     val chmodDoneToast = stringResource(R.string.sftp_chmod_done)
@@ -553,11 +563,6 @@ private fun SftpBrowserPanel(
     var chmodText by remember { mutableStateOf("") }
     var deletingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var legacyOverwritePrompt by remember { mutableStateOf<PendingLegacyOverwritePrompt?>(null) }
-
-    var editingEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
-    var editorText by remember { mutableStateOf("") }
-    var editorBusy by remember { mutableStateOf(false) }
-    var editorError by remember { mutableStateOf<String?>(null) }
 
     fun launchBackgroundUpload(uri: Uri, displayName: String, sizeBytes: Long, allowLegacy: Boolean) {
         onStartUpload(
@@ -579,7 +584,7 @@ private fun SftpBrowserPanel(
                             },
                         )
                     }
-                    else -> onBannerMessage(err.message ?: uploadDoneToast)
+                    else -> onBannerMessage(transferFailureMessage(err, uploadFailedToast))
                 }
             }
         }
@@ -616,7 +621,7 @@ private fun SftpBrowserPanel(
                 if (err is CancellationException) {
                     onBannerMessage(cancelledToast)
                 } else {
-                    onBannerMessage(err.message ?: downloadDoneToast)
+                    onBannerMessage(transferFailureMessage(err, downloadFailedToast))
                 }
             }
         }
@@ -624,19 +629,6 @@ private fun SftpBrowserPanel(
 
     val visibleEntries = remember(session.sftpEntries, showHiddenFiles) {
         if (showHiddenFiles) session.sftpEntries else session.sftpEntries.filterNot { it.isHidden }
-    }
-
-    val openEditorFor: (RemoteFileEntry) -> Unit = { entry ->
-        editingEntry = entry
-        editorText = ""
-        editorError = null
-        editorBusy = true
-        scope.launch {
-            onReadFile(entry.path)
-                .onSuccess { editorText = it }
-                .onFailure { editorError = it.message }
-            editorBusy = false
-        }
     }
 
     Column(
@@ -955,7 +947,7 @@ private fun SftpBrowserPanel(
                             color = OrbitMidnight.Foreground,
                             onClick = {
                                 actionEntry = null
-                                openEditorFor(currentAction)
+                                onOpenEditor(currentAction)
                             },
                         )
                     }
@@ -1167,14 +1159,14 @@ private fun SftpBrowserPanel(
         )
     }
 
-    val openEntry = editingEntry
-    if (openEntry != null) {
+    val draft = editorDraft
+    if (draft != null) {
         AlertDialog(
-            onDismissRequest = { if (!editorBusy) editingEntry = null },
+            onDismissRequest = { if (!draft.busy && !draft.legacyConfirmation) onCloseEditor() },
             containerColor = OrbitMidnight.Panel,
             title = {
                 Text(
-                    text = openEntry.name,
+                    text = draft.entry.name,
                     color = OrbitMidnight.Foreground,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 14.sp,
@@ -1182,63 +1174,48 @@ private fun SftpBrowserPanel(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (editorBusy) {
+                    if (draft.busy) {
                         Box(Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = OrbitMidnight.Primary, modifier = Modifier.size(24.dp))
                         }
-                    } else {
-                        OutlinedTextField(
-                            value = editorText,
-                            onValueChange = { editorText = it },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = OrbitMidnight.Primary,
-                                unfocusedBorderColor = OrbitMidnight.Border,
-                                focusedContainerColor = OrbitMidnight.TerminalCanvas,
-                                unfocusedContainerColor = OrbitMidnight.TerminalCanvas,
-                                focusedTextColor = OrbitMidnight.Foreground,
-                                unfocusedTextColor = OrbitMidnight.Foreground,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(220.dp),
-                        )
+                    } else if (draft.loaded) {
+                        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                            OutlinedTextField(
+                                value = draft.content,
+                                onValueChange = onEditEditor,
+                                enabled = !draft.legacyConfirmation,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = OrbitMidnight.Primary,
+                                    unfocusedBorderColor = OrbitMidnight.Border,
+                                    focusedContainerColor = OrbitMidnight.TerminalCanvas,
+                                    unfocusedContainerColor = OrbitMidnight.TerminalCanvas,
+                                    focusedTextColor = OrbitMidnight.Foreground,
+                                    unfocusedTextColor = OrbitMidnight.Foreground,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(220.dp),
+                            )
+                        }
                     }
-                    val errText = editorError
-                    if (!errText.isNullOrBlank()) {
-                        Text(errText, color = OrbitMidnight.Danger, fontSize = 12.sp)
+                    val failure = draft.failure
+                    if (failure != null) {
+                        val fallback = stringResource(
+                            if (failure == SftpEditorFailure.READ) R.string.sftp_read_failed
+                            else R.string.sftp_save_failed,
+                        )
+                        Text(
+                            draft.errorDetail?.takeIf { it.isNotBlank() } ?: fallback,
+                            color = OrbitMidnight.Danger,
+                            fontSize = 12.sp,
+                        )
                     }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = !editorBusy && editorError == null,
-                    onClick = {
-                        editorBusy = true
-                        val snapshotContent = editorText
-                        scope.launch {
-                            onSaveFile(openEntry.path, snapshotContent, false)
-                                .onSuccess { editingEntry = null }
-                                .onFailure { err ->
-                                    if (err is SftpLegacyNonAtomicOverwriteRequiredException) {
-                                        legacyOverwritePrompt = PendingLegacyOverwritePrompt(
-                                            displayName = openEntry.name,
-                                            retryAction = {
-                                                editorBusy = true
-                                                scope.launch {
-                                                    onSaveFile(openEntry.path, snapshotContent, true)
-                                                        .onSuccess { editingEntry = null }
-                                                        .onFailure { e2 -> editorError = e2.message }
-                                                    editorBusy = false
-                                                }
-                                            },
-                                        )
-                                    } else {
-                                        editorError = err.message
-                                    }
-                                }
-                            editorBusy = false
-                        }
-                    },
+                    enabled = draft.loaded && !draft.busy && !draft.legacyConfirmation,
+                    onClick = { onSaveEditor(false) },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = OrbitMidnight.Primary,
                         contentColor = OrbitMidnight.OnPrimary,
@@ -1249,8 +1226,8 @@ private fun SftpBrowserPanel(
             },
             dismissButton = {
                 TextButton(
-                    enabled = !editorBusy,
-                    onClick = { editingEntry = null },
+                    enabled = !draft.busy && !draft.legacyConfirmation,
+                    onClick = onCloseEditor,
                 ) {
                     Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
                 }
@@ -1258,10 +1235,16 @@ private fun SftpBrowserPanel(
         )
     }
 
-    val legacyPrompt = legacyOverwritePrompt
+    val legacyPrompt = if (draft?.legacyConfirmation == true) {
+        PendingLegacyOverwritePrompt(draft.entry.name) { onSaveEditor(true) }
+    } else legacyOverwritePrompt
+    val dismissLegacy = {
+        if (draft?.legacyConfirmation == true) onCancelEditorLegacy()
+        else legacyOverwritePrompt = null
+    }
     if (legacyPrompt != null) {
         AlertDialog(
-            onDismissRequest = { legacyOverwritePrompt = null },
+            onDismissRequest = dismissLegacy,
             containerColor = OrbitMidnight.Panel,
             title = {
                 Text(
@@ -1281,7 +1264,7 @@ private fun SftpBrowserPanel(
                 Button(
                     onClick = {
                         val action = legacyPrompt.retryAction
-                        legacyOverwritePrompt = null
+                        if (draft?.legacyConfirmation != true) legacyOverwritePrompt = null
                         action()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1293,7 +1276,7 @@ private fun SftpBrowserPanel(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { legacyOverwritePrompt = null }) {
+                TextButton(onClick = dismissLegacy) {
                     Text(stringResource(R.string.cancel), color = OrbitMidnight.Muted)
                 }
             },
